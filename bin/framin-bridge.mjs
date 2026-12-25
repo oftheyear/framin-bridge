@@ -4,7 +4,7 @@
  *
  * Exposes strictly 127.0.0.1:4317 with Origin allowlisting, constant-time Bearer
  * token auth, and shell-free stdin-only execution for whitelisted local CLIs
- * (claude, codex, gemini).
+ * (claude, codex, opencode, agy).
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -14,7 +14,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-export const VERSION = "1.0.0";
+export const VERSION = "1.1.0";
 export const HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
 export const STATE_FILE = path.join(os.homedir(), ".framin-bridge.json");
@@ -22,6 +22,7 @@ export const SANDBOX_DIR = path.join(os.tmpdir(), "framin-bridge-sandbox");
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 export const RUN_TIMEOUT_MS = 5 * 60 * 1000;
+export const MODELS_TIMEOUT_MS = 15_000;
 export const MIN_TOKEN_LENGTH = 16;
 
 export const ALLOWED_ORIGINS = new Set([
@@ -31,8 +32,16 @@ export const ALLOWED_ORIGINS = new Set([
   "http://localhost:5173",
 ]);
 
-export const ALLOWED_PROVIDERS = new Set(["claude", "codex", "gemini"]);
+export const ALLOWED_PROVIDERS = new Set(["claude", "codex", "opencode", "agy"]);
+export const ALLOWED_EFFORTS = new Set(["low", "medium", "high"]);
 export const MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/;
+
+const ANSI_ESCAPE_RE =
+  /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001B\\)|[@-Z\\-_])/g;
+const OPENCODE_MODEL_ID_RE =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:+/-]*$/;
+const OPENCODE_MODEL_FILE_EXT_RE =
+  /\.(?:tsx?|jsx?|mjs|cjs|json|md|log|txt|exe|cmd|bat)$/i;
 
 const SAFE_ENV_KEYS = [
   "PATH", "PATHEXT", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
@@ -82,15 +91,29 @@ export function resolveCliBinary(command) {
   return null;
 }
 
-/** Resolve a Windows npm .cmd shim to [node, script.js] so shell stays false. */
+/** Resolve a Windows npm .cmd shim to [node, script.js] or a native .exe so shell stays false. */
 function resolveSpawnTarget(binaryPath, args) {
   if (process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath)) {
     const content = fs.readFileSync(binaryPath, "utf8");
-    const match = content.match(/"%dp0%\\([^"]+\.(?:cjs|mjs|js))"/i);
-    if (match) {
-      const scriptPath = path.resolve(path.dirname(binaryPath), match[1]);
+    const shimDir = path.dirname(binaryPath);
+    const jsMatch = content.match(
+      /["']?(?:%dp0%|%~dp0)[\\/]+([^"'\r\n]+?\.(?:cjs|mjs|js))["']?/i
+    );
+    if (jsMatch?.[1]) {
+      const scriptPath = path.resolve(shimDir, jsMatch[1]);
       if (fs.existsSync(scriptPath)) {
         return { cmd: process.execPath, args: [scriptPath, ...args] };
+      }
+    }
+    const exeMatches = content.matchAll(
+      /["']?(?:%dp0%|%~dp0)[\\/]+([^"'\r\n]+?\.exe)["']?/gi
+    );
+    for (const m of exeMatches) {
+      const relExe = m[1];
+      if (!relExe || /(?:^|[\\/])node\.exe$/i.test(relExe)) continue;
+      const exePath = path.resolve(shimDir, relExe);
+      if (fs.existsSync(exePath)) {
+        return { cmd: exePath, args };
       }
     }
     throw new Error("Unsupported Windows shim format; install a native executable.");
@@ -114,25 +137,210 @@ function buildMinimalEnv() {
   return env;
 }
 
-export function buildCliArgs(provider, model) {
+export function buildCliArgs(provider, model, effort) {
   if (provider === "claude") {
-    const args = ["-p", "--tools", "", "--output-format", "text"];
+    const args = ["--print", "--tools", "", "--strict-mcp-config", "--output-format", "text"];
+    if (effort) args.push("--effort", effort);
     if (model) args.push("--model", model);
     return args;
   }
   if (provider === "codex") {
     const args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check"];
-    if (model) args.push("-m", model);
+    if (model) args.push("--model", model);
     args.push("-");
     return args;
   }
-  // gemini
-  const args = ["-p", "", "--sandbox", "--approval-mode", "plan"];
-  if (model) args.push("-m", model);
-  return args;
+  if (provider === "opencode") {
+    const args = ["run", "--format", "json"];
+    if (model) args.push("--model", model);
+    return args;
+  }
+  if (provider === "agy") {
+    const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"];
+    if (effort) args.push("--effort", effort);
+    if (model) args.push("--model", model);
+    return args;
+  }
+  throw new Error(`Unsupported provider: ${provider}`);
 }
 
-export function runCliProcess({ provider, model, prompt, timeoutMs = RUN_TIMEOUT_MS }) {
+export function buildCliStdin(provider, prompt) {
+  if (provider === "agy") {
+    return `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`;
+  }
+  return prompt;
+}
+
+export function extractCliOutput(provider, stdout) {
+  if (provider === "opencode") {
+    const parts = [];
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      try {
+        const ev = JSON.parse(line);
+        if (typeof ev?.text === "string") parts.push(ev.text);
+        if (typeof ev?.part?.text === "string") parts.push(ev.part.text);
+      } catch {
+        // ignore non-JSON line
+      }
+    }
+    return { text: parts.join("\n").trim() || stdout.trim() };
+  }
+
+  if (provider === "agy") {
+    let result = null;
+    let streamError;
+    for (const rawLine of stdout.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith("{")) continue;
+      try {
+        const ev = JSON.parse(line);
+        if (ev?.event === "result") {
+          result = ev.result && typeof ev.result === "object" ? ev.result : ev;
+        } else if (ev?.event === "error") {
+          const msg =
+            typeof ev.error === "string"
+              ? ev.error.trim()
+              : typeof ev.error?.message === "string"
+                ? ev.error.message.trim()
+                : typeof ev.message === "string"
+                  ? ev.message.trim()
+                  : "";
+          if (msg) streamError = msg;
+        }
+      } catch {
+        // ignore non-JSON line
+      }
+    }
+    if (result) {
+      const status = typeof result.status === "string" ? result.status.trim() : "";
+      const errText =
+        typeof result.error === "string"
+          ? result.error.trim()
+          : typeof result.error?.message === "string"
+            ? result.error.message.trim()
+            : "";
+      if (status && status.toUpperCase() !== "SUCCESS") {
+        const fallback = typeof result.response === "string" ? result.response.trim() : "";
+        return {
+          text: "",
+          error: errText || fallback || streamError || `AGY stopped with status "${status}".`,
+        };
+      }
+      if (errText) {
+        return { text: "", error: errText };
+      }
+      const text =
+        typeof result.response === "string"
+          ? result.response.trim()
+          : typeof result.text === "string"
+            ? result.text.trim()
+            : "";
+      return { text: text || stdout.trim() };
+    }
+    if (streamError) {
+      return { text: "", error: streamError };
+    }
+    return { text: stdout.trim() };
+  }
+
+  return { text: stdout };
+}
+
+export function parseOpenCodeModelsOutput(stdout) {
+  const seen = new Set();
+  const models = [];
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.replace(ANSI_ESCAPE_RE, "").trim();
+    if (!line) continue;
+
+    const token = line.split(/\s+/)[0] || "";
+    if (!OPENCODE_MODEL_ID_RE.test(token)) continue;
+    if (OPENCODE_MODEL_FILE_EXT_RE.test(token)) continue;
+    if (seen.has(token)) continue;
+
+    seen.add(token);
+    models.push(token);
+  }
+
+  return models;
+}
+
+export function listOpenCodeModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    const binary = resolveCliBinary("opencode");
+    if (!binary) {
+      const err = new Error('CLI "opencode" is not installed on PATH.');
+      err.status = 404;
+      reject(err);
+      return;
+    }
+
+    let target;
+    try {
+      target = resolveSpawnTarget(binary, ["models"]);
+    } catch (err) {
+      err.status = 500;
+      reject(err);
+      return;
+    }
+
+    fs.mkdirSync(SANDBOX_DIR, { recursive: true });
+    const child = spawn(target.cmd, target.args, {
+      shell: false,
+      cwd: SANDBOX_DIR,
+      env: buildMinimalEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGKILL");
+      const err = new Error('CLI "opencode" models command timed out.');
+      err.status = 504;
+      reject(err);
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk) => {
+      if (stdout.length < MAX_OUTPUT_BYTES) stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < MAX_OUTPUT_BYTES) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      err.status = 502;
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (code !== 0) {
+        const err = new Error(stderr.trim() || `CLI "opencode" exited with code ${code}.`);
+        err.status = 502;
+        reject(err);
+        return;
+      }
+      resolve(parseOpenCodeModelsOutput(stdout));
+    });
+
+    child.stdin.on("error", () => {});
+    child.stdin.end();
+  });
+}
+
+export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     const binary = resolveCliBinary(provider);
     if (!binary) {
@@ -144,7 +352,7 @@ export function runCliProcess({ provider, model, prompt, timeoutMs = RUN_TIMEOUT
 
     let target;
     try {
-      target = resolveSpawnTarget(binary, buildCliArgs(provider, model));
+      target = resolveSpawnTarget(binary, buildCliArgs(provider, model, effort));
     } catch (err) {
       err.status = 500;
       reject(err);
@@ -196,11 +404,18 @@ export function runCliProcess({ provider, model, prompt, timeoutMs = RUN_TIMEOUT
         reject(err);
         return;
       }
-      resolve({ text: stdout, provider, model: model || null });
+      const extracted = extractCliOutput(provider, stdout);
+      if (extracted.error) {
+        const err = new Error(extracted.error);
+        err.status = 502;
+        reject(err);
+        return;
+      }
+      resolve({ text: extracted.text, provider, model: model || null });
     });
 
     child.stdin.on("error", () => {});
-    child.stdin.end(prompt, "utf8");
+    child.stdin.end(buildCliStdin(provider, prompt), "utf8");
   });
 }
 
@@ -249,6 +464,7 @@ export function createBridgeServer({
   allowedOrigins = ALLOWED_ORIGINS,
   runCli = runCliProcess,
   getProviders = detectProviders,
+  getOpenCodeModels = listOpenCodeModels,
 }) {
   if (!token || token.length < MIN_TOKEN_LENGTH) {
     throw new Error(`Bridge token must be at least ${MIN_TOKEN_LENGTH} characters.`);
@@ -286,10 +502,32 @@ export function createBridgeServer({
       return;
     }
 
-    const urlPath = (req.url || "/").split("?")[0];
+    let reqUrl;
+    try {
+      reqUrl = new URL(req.url || "/", `http://${HOST}:${port}`);
+    } catch {
+      sendJson(res, 400, { ok: false, error: "Invalid request URL." }, corsHeaders);
+      return;
+    }
+    const urlPath = reqUrl.pathname;
 
     if (req.method === "GET" && urlPath === "/health") {
       sendJson(res, 200, { ok: true, version: VERSION, port, providers: getProviders() }, corsHeaders);
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/models") {
+      const provider = (reqUrl.searchParams.get("provider") || "").trim();
+      if (provider !== "opencode") {
+        sendJson(res, 400, { ok: false, error: "Only provider=opencode is supported." }, corsHeaders);
+        return;
+      }
+      try {
+        const models = await getOpenCodeModels();
+        sendJson(res, 200, { ok: true, models }, corsHeaders);
+      } catch (err) {
+        sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);
+      }
       return;
     }
 
@@ -315,6 +553,13 @@ export function createBridgeServer({
         return;
       }
 
+      const hasEffort = body?.effort !== undefined && body?.effort !== null && body?.effort !== "";
+      const effort = hasEffort ? (typeof body.effort === "string" ? body.effort.trim() : "") : "";
+      if (hasEffort && !ALLOWED_EFFORTS.has(effort)) {
+        sendJson(res, 400, { ok: false, error: "Invalid effort level." }, corsHeaders);
+        return;
+      }
+
       const prompt = typeof body?.prompt === "string" ? body.prompt : "";
       if (!prompt.trim()) {
         sendJson(res, 400, { ok: false, error: "Prompt is required." }, corsHeaders);
@@ -328,7 +573,12 @@ export function createBridgeServer({
 
       runInFlight = true;
       try {
-        const result = await runCli({ provider, model: model || undefined, prompt });
+        const result = await runCli({
+          provider,
+          model: model || undefined,
+          effort: effort || undefined,
+          prompt,
+        });
         sendJson(res, 200, { ok: true, ...result }, corsHeaders);
       } catch (err) {
         sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);

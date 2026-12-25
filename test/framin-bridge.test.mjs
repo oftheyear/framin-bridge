@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { createBridgeServer, VERSION } from "../bin/framin-bridge.mjs";
+import {
+  ALLOWED_PROVIDERS,
+  buildCliArgs,
+  buildCliStdin,
+  createBridgeServer,
+  extractCliOutput,
+  parseOpenCodeModelsOutput,
+  VERSION,
+} from "../bin/framin-bridge.mjs";
 
 const TEST_TOKEN = "test-bridge-token-1234567890";
 const ALLOWED_ORIGIN = "https://framin.studio";
@@ -14,7 +22,8 @@ describe("framin-bridge HTTP server", () => {
     server = createBridgeServer({
       token: TEST_TOKEN,
       port: 4317,
-      getProviders: () => ["claude", "gemini"],
+      getProviders: () => ["claude", "codex", "opencode", "agy"],
+      getOpenCodeModels: async () => ["opencode/gpt-5", "anthropic/claude-sonnet-4"],
       runCli: async (args) => {
         lastRunArgs = args;
         return { text: `echo:${args.prompt}`, provider: args.provider, model: args.model || null };
@@ -80,6 +89,12 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(wrong.status, 401);
   });
 
+  it("exposes v1.1.0 and the strict provider whitelist", () => {
+    assert.equal(VERSION, "1.1.0");
+    assert.deepEqual([...ALLOWED_PROVIDERS], ["claude", "codex", "opencode", "agy"]);
+    assert.equal(ALLOWED_PROVIDERS.has("gemini"), false);
+  });
+
   it("returns ok, version, port, and installed providers from GET /health", async () => {
     const res = await fetch(`${baseUrl}/health`, {
       headers: {
@@ -92,23 +107,40 @@ describe("framin-bridge HTTP server", () => {
       ok: true,
       version: VERSION,
       port: 4317,
-      providers: ["claude", "gemini"],
+      providers: ["claude", "codex", "opencode", "agy"],
     });
   });
 
-  it("rejects non-whitelisted providers on POST /run", async () => {
-    const res = await fetch(`${baseUrl}/run`, {
-      method: "POST",
-      headers: {
-        Origin: ALLOWED_ORIGIN,
-        Authorization: `Bearer ${TEST_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ provider: "bash", prompt: "whoami" }),
-    });
-    assert.equal(res.status, 400);
-    const json = await res.json();
-    assert.equal(json.ok, false);
+  it("accepts all whitelisted providers and rejects non-whitelisted providers on POST /run", async () => {
+    for (const badProvider of ["gemini", "bash"]) {
+      const res = await fetch(`${baseUrl}/run`, {
+        method: "POST",
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          Authorization: `Bearer ${TEST_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ provider: badProvider, prompt: "whoami" }),
+      });
+      assert.equal(res.status, 400);
+      const json = await res.json();
+      assert.equal(json.ok, false);
+    }
+
+    for (const provider of ["claude", "codex", "opencode", "agy"]) {
+      const res = await fetch(`${baseUrl}/run`, {
+        method: "POST",
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          Authorization: `Bearer ${TEST_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ provider, prompt: `hi ${provider}` }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(lastRunArgs.provider, provider);
+      assert.equal(lastRunArgs.effort, undefined);
+    }
   });
 
   it("validates optional model identifier strictly against safe regex", async () => {
@@ -144,6 +176,7 @@ describe("framin-bridge HTTP server", () => {
     assert.deepEqual(lastRunArgs, {
       provider: "claude",
       model: "claude-sonnet-4-20250514",
+      effort: undefined,
       prompt: "Block a shot",
     });
     assert.deepEqual(await good.json(), {
@@ -151,6 +184,90 @@ describe("framin-bridge HTTP server", () => {
       text: "echo:Block a shot",
       provider: "claude",
       model: "claude-sonnet-4-20250514",
+    });
+  });
+
+  it("validates optional effort against low, medium, and high", async () => {
+    for (const effort of ["low", "medium", "high"]) {
+      const res = await fetch(`${baseUrl}/run`, {
+        method: "POST",
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          Authorization: `Bearer ${TEST_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: "claude",
+          effort,
+          prompt: "Block a shot",
+        }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(lastRunArgs.effort, effort);
+    }
+
+    for (const badEffort of ["max", "high; rm -rf /", 123, "   "]) {
+      const res = await fetch(`${baseUrl}/run`, {
+        method: "POST",
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          Authorization: `Bearer ${TEST_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: "agy",
+          effort: badEffort,
+          prompt: "Block a shot",
+        }),
+      });
+      assert.equal(res.status, 400);
+      assert.equal((await res.json()).ok, false);
+    }
+  });
+
+  it("enforces auth, origin, and provider=opencode validation on GET /models", async () => {
+    const forbidden = await fetch(`${baseUrl}/models?provider=opencode`, {
+      headers: {
+        Origin: "https://evil.example.com",
+        Authorization: `Bearer ${TEST_TOKEN}`,
+      },
+    });
+    assert.equal(forbidden.status, 403);
+
+    const missingAuth = await fetch(`${baseUrl}/models?provider=opencode`, {
+      headers: { Origin: ALLOWED_ORIGIN },
+    });
+    assert.equal(missingAuth.status, 401);
+
+    const wrongAuth = await fetch(`${baseUrl}/models?provider=opencode`, {
+      headers: {
+        Origin: ALLOWED_ORIGIN,
+        Authorization: "Bearer wrong-token-0000000000000000",
+      },
+    });
+    assert.equal(wrongAuth.status, 401);
+
+    for (const query of ["", "?provider=claude", "?provider=gemini", "?provider=codex", "?provider=agy"]) {
+      const bad = await fetch(`${baseUrl}/models${query}`, {
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          Authorization: `Bearer ${TEST_TOKEN}`,
+        },
+      });
+      assert.equal(bad.status, 400);
+      assert.equal((await bad.json()).ok, false);
+    }
+
+    const ok = await fetch(`${baseUrl}/models?provider=opencode`, {
+      headers: {
+        Origin: ALLOWED_ORIGIN,
+        Authorization: `Bearer ${TEST_TOKEN}`,
+      },
+    });
+    assert.equal(ok.status, 200);
+    assert.deepEqual(await ok.json(), {
+      ok: true,
+      models: ["opencode/gpt-5", "anthropic/claude-sonnet-4"],
     });
   });
 
@@ -164,7 +281,7 @@ describe("framin-bridge HTTP server", () => {
         Authorization: `Bearer ${TEST_TOKEN}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ provider: "gemini", prompt: "   " }),
+      body: JSON.stringify({ provider: "agy", prompt: "   " }),
     });
     assert.equal(res.status, 400);
   });
@@ -237,5 +354,143 @@ describe("framin-bridge HTTP server", () => {
     } finally {
       await new Promise((resolve) => concurrentServer.close(resolve));
     }
+  });
+});
+
+describe("framin-bridge CLI helpers", () => {
+  it("builds safe args for claude, codex, opencode, and agy", () => {
+    assert.deepEqual(buildCliArgs("claude"), [
+      "--print",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--output-format",
+      "text",
+    ]);
+    assert.deepEqual(buildCliArgs("claude", "sonnet", "high"), [
+      "--print",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--output-format",
+      "text",
+      "--effort",
+      "high",
+      "--model",
+      "sonnet",
+    ]);
+
+    assert.deepEqual(buildCliArgs("codex"), [
+      "exec",
+      "--sandbox",
+      "read-only",
+      "--skip-git-repo-check",
+      "-",
+    ]);
+    assert.deepEqual(buildCliArgs("codex", "o4-mini"), [
+      "exec",
+      "--sandbox",
+      "read-only",
+      "--skip-git-repo-check",
+      "--model",
+      "o4-mini",
+      "-",
+    ]);
+
+    assert.deepEqual(buildCliArgs("opencode"), ["run", "--format", "json"]);
+    assert.deepEqual(buildCliArgs("opencode", "opencode/gpt-5"), [
+      "run",
+      "--format",
+      "json",
+      "--model",
+      "opencode/gpt-5",
+    ]);
+
+    assert.deepEqual(buildCliArgs("agy"), [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--disable-slash-commands",
+    ]);
+    assert.deepEqual(buildCliArgs("agy", "gemini-4-neon", "medium"), [
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--disable-slash-commands",
+      "--effort",
+      "medium",
+      "--model",
+      "gemini-4-neon",
+    ]);
+
+    assert.throws(() => buildCliArgs("gemini"), /Unsupported provider/);
+  });
+
+  it("formats stdin and parses NDJSON output for agy and opencode", () => {
+    assert.equal(
+      buildCliStdin("agy", "Block a shot"),
+      `${JSON.stringify({ event: "user", message: { content: "Block a shot" } })}\n`
+    );
+    assert.equal(buildCliStdin("claude", "Block a shot"), "Block a shot");
+
+    const agyOk = [
+      JSON.stringify({ event: "init", session_id: "s1" }),
+      JSON.stringify({
+        event: "result",
+        result: { status: "SUCCESS", response: '{"summary":"ok","actions":[]}' },
+      }),
+    ].join("\n");
+    assert.deepEqual(extractCliOutput("agy", agyOk), {
+      text: '{"summary":"ok","actions":[]}',
+    });
+
+    const agyFailed = JSON.stringify({
+      event: "result",
+      result: { status: "FAILED", error: "bad effort" },
+    });
+    assert.deepEqual(extractCliOutput("agy", agyFailed), {
+      text: "",
+      error: "bad effort",
+    });
+
+    const agyStreamError = JSON.stringify({
+      event: "error",
+      error: { message: "stream failed" },
+    });
+    assert.deepEqual(extractCliOutput("agy", agyStreamError), {
+      text: "",
+      error: "stream failed",
+    });
+
+    const opencodeOut = [
+      JSON.stringify({ type: "reasoning", part: { type: "reasoning" } }),
+      JSON.stringify({ part: { type: "text", text: "first line" } }),
+      JSON.stringify({ text: "second line" }),
+    ].join("\n");
+    assert.deepEqual(extractCliOutput("opencode", opencodeOut), {
+      text: "first line\nsecond line",
+    });
+  });
+
+  it("strips ANSI codes and keeps unique valid provider/model ids from opencode models output", () => {
+    const raw = [
+      "\u001b[32mAvailable models:\u001b[0m",
+      "",
+      "\u001b[36mopencode/gpt-5\u001b[0m",
+      "anthropic/claude-sonnet-4  extra note",
+      "opencode/gpt-5",
+      "openai/o4-mini:free",
+      "not-a-model-id",
+      "src/index.ts",
+      "config/settings.json",
+    ].join("\n");
+
+    assert.deepEqual(parseOpenCodeModelsOutput(raw), [
+      "opencode/gpt-5",
+      "anthropic/claude-sonnet-4",
+      "openai/o4-mini:free",
+    ]);
   });
 });
