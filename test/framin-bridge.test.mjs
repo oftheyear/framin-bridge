@@ -12,6 +12,8 @@ import {
   createBridgeServer,
   extractCliOutput,
   isDirectEntrypoint,
+  parseAgyModelsOutput,
+  parseCodexModelsPayload,
   parseOpenCodeModelsOutput,
   VERSION,
 } from "../bin/framin-bridge.mjs";
@@ -30,6 +32,14 @@ describe("framin-bridge HTTP server", () => {
       port: 4317,
       getProviders: () => ["claude", "codex", "opencode", "agy"],
       getOpenCodeModels: async () => ["opencode/gpt-5", "anthropic/claude-sonnet-4"],
+      getAgyModels: async () => [
+        { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+        { id: "gemini-4-helium", label: "Gemini 4 Helium" },
+      ],
+      getCodexModels: async () => [
+        { id: "gpt-5.4", label: "GPT-5.4" },
+        { id: "o4-mini", label: "o4-mini" },
+      ],
       runCli: async (args) => {
         lastRunArgs = args;
         return { text: `echo:${args.prompt}`, provider: args.provider, model: args.model || null };
@@ -95,8 +105,8 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(wrong.status, 401);
   });
 
-  it("exposes v1.1.1 and the strict provider whitelist", () => {
-    assert.equal(VERSION, "1.1.1");
+  it("exposes v1.1.2 and the strict provider whitelist", () => {
+    assert.equal(VERSION, "1.1.2");
     assert.deepEqual([...ALLOWED_PROVIDERS], ["claude", "codex", "opencode", "agy"]);
     assert.equal(ALLOWED_PROVIDERS.has("gemini"), false);
   });
@@ -231,7 +241,7 @@ describe("framin-bridge HTTP server", () => {
     }
   });
 
-  it("enforces auth, origin, and provider=opencode validation on GET /models", async () => {
+  it("enforces auth, origin, and provider validation on GET /models", async () => {
     const forbidden = await fetch(`${baseUrl}/models?provider=opencode`, {
       headers: {
         Origin: "https://evil.example.com",
@@ -253,7 +263,7 @@ describe("framin-bridge HTTP server", () => {
     });
     assert.equal(wrongAuth.status, 401);
 
-    for (const query of ["", "?provider=claude", "?provider=gemini", "?provider=codex", "?provider=agy"]) {
+    for (const query of ["", "?provider=claude", "?provider=gemini"]) {
       const bad = await fetch(`${baseUrl}/models${query}`, {
         headers: {
           Origin: ALLOWED_ORIGIN,
@@ -264,16 +274,46 @@ describe("framin-bridge HTTP server", () => {
       assert.equal((await bad.json()).ok, false);
     }
 
-    const ok = await fetch(`${baseUrl}/models?provider=opencode`, {
+    const opencodeRes = await fetch(`${baseUrl}/models?provider=opencode`, {
       headers: {
         Origin: ALLOWED_ORIGIN,
         Authorization: `Bearer ${TEST_TOKEN}`,
       },
     });
-    assert.equal(ok.status, 200);
-    assert.deepEqual(await ok.json(), {
+    assert.equal(opencodeRes.status, 200);
+    assert.deepEqual(await opencodeRes.json(), {
       ok: true,
       models: ["opencode/gpt-5", "anthropic/claude-sonnet-4"],
+    });
+
+    const agyRes = await fetch(`${baseUrl}/models?provider=agy`, {
+      headers: {
+        Origin: ALLOWED_ORIGIN,
+        Authorization: `Bearer ${TEST_TOKEN}`,
+      },
+    });
+    assert.equal(agyRes.status, 200);
+    assert.deepEqual(await agyRes.json(), {
+      ok: true,
+      models: [
+        { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+        { id: "gemini-4-helium", label: "Gemini 4 Helium" },
+      ],
+    });
+
+    const codexRes = await fetch(`${baseUrl}/models?provider=codex`, {
+      headers: {
+        Origin: ALLOWED_ORIGIN,
+        Authorization: `Bearer ${TEST_TOKEN}`,
+      },
+    });
+    assert.equal(codexRes.status, 200);
+    assert.deepEqual(await codexRes.json(), {
+      ok: true,
+      models: [
+        { id: "gpt-5.4", label: "GPT-5.4" },
+        { id: "o4-mini", label: "o4-mini" },
+      ],
     });
   });
 
@@ -498,6 +538,51 @@ describe("framin-bridge CLI helpers", () => {
       "anthropic/claude-sonnet-4",
       "openai/o4-mini:free",
     ]);
+  });
+
+  it("parses AGY models output, strips ANSI, and collapses per-effort duplicates", () => {
+    const raw = [
+      "\u001b[33mFetching models...\u001b[0m",
+      "Available models:",
+      "\u001b[36mgemini-4-neon-high\u001b[0m\tGemini 4 Neon (High)",
+      "gemini-4-neon-low\tGemini 4 Neon (Low)",
+      "gemini-4-helium-medium  Gemini 4 Helium (Medium)",
+      "gemini-4-carbon-xhigh",
+      "claude-sonnet-5-5-max\tClaude Sonnet 5.5 (Max)",
+      "Usage: agy models",
+    ].join("\n");
+
+    assert.deepEqual(parseAgyModelsOutput(raw), [
+      { id: "gemini-4-neon", label: "Gemini 4 Neon" },
+      { id: "gemini-4-helium", label: "Gemini 4 Helium" },
+      { id: "gemini-4-carbon", label: "gemini-4-carbon-xhigh" },
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+    ]);
+  });
+
+  it("parses Codex debug models JSON and filters visibility and internal slugs", () => {
+    const payload = JSON.stringify({
+      models: [
+        { slug: "gpt-5.4", display_name: "GPT-5.4", visibility: "list" },
+        { slug: "gpt-5.4", display_name: "GPT-5.4 Dup", visibility: "list" },
+        { slug: "o4-mini", visibility: "list" },
+        { slug: "hidden-model", display_name: "Hidden", visibility: "hide" },
+        { slug: "codex-auto-review", display_name: "Auto Review", visibility: "list" },
+        { slug: "gpt-reserve", display_name: "Reserve", visibility: "list" },
+      ],
+    });
+    assert.deepEqual(parseCodexModelsPayload(payload), [
+      { id: "gpt-5.4", label: "GPT-5.4" },
+      { id: "o4-mini", label: "o4-mini" },
+    ]);
+
+    const wrapped = `debug log line\n${payload}\ntrailing log`;
+    assert.deepEqual(parseCodexModelsPayload(wrapped), [
+      { id: "gpt-5.4", label: "GPT-5.4" },
+      { id: "o4-mini", label: "o4-mini" },
+    ]);
+    assert.deepEqual(parseCodexModelsPayload("not json at all"), []);
+    assert.deepEqual(parseCodexModelsPayload(""), []);
   });
 
   it("resolves symlinked bin entrypoints via realpathSync with path.resolve fallback", () => {

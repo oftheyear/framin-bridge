@@ -14,7 +14,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "1.1.1";
+export const VERSION = "1.1.2";
 export const HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
 export const STATE_FILE = path.join(os.homedir(), ".framin-bridge.json");
@@ -33,6 +33,7 @@ export const ALLOWED_ORIGINS = new Set([
 ]);
 
 export const ALLOWED_PROVIDERS = new Set(["claude", "codex", "opencode", "agy"]);
+export const MODEL_LIST_PROVIDERS = new Set(["opencode", "agy", "codex"]);
 export const ALLOWED_EFFORTS = new Set(["low", "medium", "high"]);
 export const MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/;
 
@@ -42,6 +43,9 @@ const OPENCODE_MODEL_ID_RE =
   /^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9][A-Za-z0-9._:+/-]*$/;
 const OPENCODE_MODEL_FILE_EXT_RE =
   /\.(?:tsx?|jsx?|mjs|cjs|json|md|log|txt|exe|cmd|bat)$/i;
+const AGY_MODEL_EFFORT_SUFFIX_RE = /-(?:none|low|medium|high|xhigh|max)$/i;
+const AGY_LABEL_EFFORT_SUFFIX_RE = /\s*\((?:none|low|medium|high|xhigh|extra|max)\)\s*$/i;
+const CODEX_INTERNAL_MODEL_SLUGS = new Set(["codex-auto-review", "gpt-reserve"]);
 
 const SAFE_ENV_KEYS = [
   "PATH", "PATHEXT", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
@@ -268,11 +272,99 @@ export function parseOpenCodeModelsOutput(stdout) {
   return models;
 }
 
-export function listOpenCodeModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
+export function parseAgyModelsOutput(stdout) {
+  const seenRaw = new Set();
+  const parsed = [];
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.replace(ANSI_ESCAPE_RE, "").trim();
+    if (!line || line.endsWith("...") || /^(fetching|usage|error|available)/i.test(line)) {
+      continue;
+    }
+
+    let id = "";
+    let label = "";
+
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx > 0) {
+      id = line.slice(0, tabIdx).trim();
+      label = line.slice(tabIdx + 1).trim();
+    } else {
+      const multiSpace = line.match(/^([a-zA-Z0-9._:/-]+)\s{2,}(.+)$/);
+      if (multiSpace) {
+        id = multiSpace[1].trim();
+        label = multiSpace[2].trim();
+      } else if (/^[a-zA-Z0-9._:/-]+$/.test(line) && /[-/.]/.test(line)) {
+        id = line;
+        label = line;
+      }
+    }
+
+    if (!id || /\s/.test(id) || seenRaw.has(id)) continue;
+    seenRaw.add(id);
+    parsed.push({ id, label: label || id });
+  }
+
+  const seenCollapsed = new Set();
+  const collapsed = [];
+  for (const m of parsed) {
+    const trimmed = m.id.trim();
+    const base = trimmed.replace(AGY_MODEL_EFFORT_SUFFIX_RE, "");
+    const id = base || trimmed;
+    if (!id || seenCollapsed.has(id)) continue;
+    seenCollapsed.add(id);
+    const label = m.label.replace(AGY_LABEL_EFFORT_SUFFIX_RE, "").trim() || id;
+    collapsed.push({ id, label });
+  }
+
+  return collapsed;
+}
+
+export function parseCodexModelsPayload(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) return [];
+    try {
+      parsed = JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+      return [];
+    }
+  }
+
+  const list =
+    parsed && typeof parsed === "object" && Array.isArray(parsed.models)
+      ? parsed.models
+      : [];
+
+  const seen = new Set();
+  const models = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const slug = typeof item.slug === "string" ? item.slug.trim() : "";
+    if (!slug || seen.has(slug)) continue;
+    if (item.visibility !== "list") continue;
+    if (CODEX_INTERNAL_MODEL_SLUGS.has(slug.toLowerCase())) continue;
+    seen.add(slug);
+    const displayName =
+      typeof item.display_name === "string" ? item.display_name.trim() : "";
+    models.push({ id: slug, label: displayName || slug });
+  }
+
+  return models;
+}
+
+function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const binary = resolveCliBinary("opencode");
+    const binary = resolveCliBinary(provider);
     if (!binary) {
-      const err = new Error('CLI "opencode" is not installed on PATH.');
+      const err = new Error(`CLI "${provider}" is not installed on PATH.`);
       err.status = 404;
       reject(err);
       return;
@@ -280,7 +372,7 @@ export function listOpenCodeModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
 
     let target;
     try {
-      target = resolveSpawnTarget(binary, ["models"]);
+      target = resolveSpawnTarget(binary, args);
     } catch (err) {
       err.status = 500;
       reject(err);
@@ -304,7 +396,7 @@ export function listOpenCodeModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
       if (settled) return;
       settled = true;
       child.kill("SIGKILL");
-      const err = new Error('CLI "opencode" models command timed out.');
+      const err = new Error(`CLI "${provider}" ${args.join(" ")} command timed out.`);
       err.status = 504;
       reject(err);
     }, timeoutMs);
@@ -327,17 +419,53 @@ export function listOpenCodeModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
       settled = true;
       clearTimeout(timer);
       if (code !== 0) {
-        const err = new Error(stderr.trim() || `CLI "opencode" exited with code ${code}.`);
+        const err = new Error(stderr.trim() || `CLI "${provider}" exited with code ${code}.`);
         err.status = 502;
         reject(err);
         return;
       }
-      resolve(parseOpenCodeModelsOutput(stdout));
+      resolve(stdout);
     });
 
     child.stdin.on("error", () => {});
     child.stdin.end();
   });
+}
+
+export async function listOpenCodeModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
+  const stdout = await runCliSubcommand("opencode", ["models"], timeoutMs);
+  return parseOpenCodeModelsOutput(stdout);
+}
+
+export async function listAgyModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
+  const stdout = await runCliSubcommand("agy", ["models"], timeoutMs);
+  return parseAgyModelsOutput(stdout);
+}
+
+export async function listCodexModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
+  let primarySucceeded = false;
+  try {
+    const stdout = await runCliSubcommand("codex", ["debug", "models"], timeoutMs);
+    primarySucceeded = true;
+    const models = parseCodexModelsPayload(stdout);
+    if (models.length > 0) return models;
+  } catch (err) {
+    if (err?.status === 404 || err?.status === 500) {
+      throw err;
+    }
+  }
+
+  try {
+    const bundledStdout = await runCliSubcommand(
+      "codex",
+      ["debug", "models", "--bundled"],
+      timeoutMs
+    );
+    return parseCodexModelsPayload(bundledStdout);
+  } catch (err) {
+    if (primarySucceeded) return [];
+    throw err;
+  }
 }
 
 export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN_TIMEOUT_MS }) {
@@ -465,6 +593,8 @@ export function createBridgeServer({
   runCli = runCliProcess,
   getProviders = detectProviders,
   getOpenCodeModels = listOpenCodeModels,
+  getAgyModels = listAgyModels,
+  getCodexModels = listCodexModels,
 }) {
   if (!token || token.length < MIN_TOKEN_LENGTH) {
     throw new Error(`Bridge token must be at least ${MIN_TOKEN_LENGTH} characters.`);
@@ -518,12 +648,22 @@ export function createBridgeServer({
 
     if (req.method === "GET" && urlPath === "/models") {
       const provider = (reqUrl.searchParams.get("provider") || "").trim();
-      if (provider !== "opencode") {
-        sendJson(res, 400, { ok: false, error: "Only provider=opencode is supported." }, corsHeaders);
+      if (!MODEL_LIST_PROVIDERS.has(provider)) {
+        sendJson(
+          res,
+          400,
+          { ok: false, error: "Only provider=opencode, provider=agy, or provider=codex is supported." },
+          corsHeaders
+        );
         return;
       }
       try {
-        const models = await getOpenCodeModels();
+        const models =
+          provider === "opencode"
+            ? await getOpenCodeModels()
+            : provider === "agy"
+              ? await getAgyModels()
+              : await getCodexModels();
         sendJson(res, 200, { ok: true, models }, corsHeaders);
       } catch (err) {
         sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);

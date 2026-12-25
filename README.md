@@ -43,7 +43,7 @@ npx framin-bridge stop
 ## Endpoints
 
 - `GET /health` — Returns `{ ok, version, port, providers }` for installed whitelisted CLIs.
-- `GET /models?provider=opencode` — Runs `opencode models` (15s timeout, strips ANSI sequences, keeps valid `provider/model` lines) and returns `{ ok: true, models }`. Returns `400` for any other provider.
+- `GET /models?provider=opencode|agy|codex` — Runs live model discovery (15s timeout, `shell: false`, empty sandbox dir). Returns `{ ok: true, models: string[] }` for `opencode`, and `{ ok: true, models: Array<{ id, label }> }` for `agy` (effort-collapsed `agy models`) and `codex` (`codex debug models`, falling back to `--bundled`). Returns `400` for any other provider.
 - `POST /run` — Accepts `{ provider, model?, effort?, prompt }` (max 2 MB, max 1 concurrent `/run` request) and returns `{ ok, text, provider, model }`.
 
 ## Provenance Verification
