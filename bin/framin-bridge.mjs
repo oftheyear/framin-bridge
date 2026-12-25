@@ -14,28 +14,89 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "1.1.2";
+export const VERSION = "1.2.0";
 export const HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
 export const STATE_FILE = path.join(os.homedir(), ".framin-bridge.json");
-export const SANDBOX_DIR = path.join(os.tmpdir(), "framin-bridge-sandbox");
 export const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 export const RUN_TIMEOUT_MS = 5 * 60 * 1000;
 export const MODELS_TIMEOUT_MS = 15_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 export const MIN_TOKEN_LENGTH = 16;
+export const BRIDGE_HEADER_NAME = "X-Framin-Bridge";
+export const BRIDGE_HEADER_VALUE = "1";
 
 export const ALLOWED_ORIGINS = new Set([
   "https://framin.studio",
   "https://www.framin.studio",
-  "http://127.0.0.1:5173",
-  "http://localhost:5173",
 ]);
+const DEV_ORIGIN_RE = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/;
 
 export const ALLOWED_PROVIDERS = new Set(["claude", "codex", "opencode", "agy"]);
+export const DEFAULT_ENABLED_PROVIDERS = new Set(["claude", "codex"]);
 export const MODEL_LIST_PROVIDERS = new Set(["opencode", "agy", "codex"]);
 export const ALLOWED_EFFORTS = new Set(["low", "medium", "high"]);
-export const MODEL_RE = /^[a-zA-Z0-9._:/-]{1,100}$/;
+export const MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,99}$/;
+
+export const OPENCODE_DENY_CONFIG =
+  JSON.stringify(
+    {
+      $schema: "https://opencode.ai/config.json",
+      permission: { "*": "deny" },
+    },
+    null,
+    2
+  ) + "\n";
+
+const activeTempDirs = new Set();
+
+export function isOriginAllowed(
+  origin,
+  { allowedOrigins = ALLOWED_ORIGINS, allowDevOrigin = false } = {}
+) {
+  if (allowedOrigins.has(origin)) return true;
+  if (allowDevOrigin && DEV_ORIGIN_RE.test(origin)) return true;
+  return false;
+}
+
+export function createSandboxDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "framin-bridge-"));
+  activeTempDirs.add(dir);
+  return dir;
+}
+
+export function cleanupSandboxDir(dir) {
+  if (!dir) return;
+  activeTempDirs.delete(dir);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // ignore transient Windows lock errors during process teardown
+  }
+}
+
+export function cleanupAllSandboxDirs() {
+  for (const dir of [...activeTempDirs]) {
+    cleanupSandboxDir(dir);
+  }
+}
+
+export function prepareOpenCodeSandbox(dir) {
+  const configPath = path.join(dir, "opencode.jsonc");
+  fs.writeFileSync(configPath, OPENCODE_DENY_CONFIG, { encoding: "utf8", mode: 0o600 });
+  return configPath;
+}
+
+export function disabledProviderMessage(provider) {
+  if (provider === "opencode") {
+    return 'Provider "opencode" is disabled by default. Restart framin-bridge with --allow-opencode (or --providers=...,opencode) to opt in.';
+  }
+  if (provider === "agy") {
+    return 'Provider "agy" is disabled by default. Restart framin-bridge with --allow-agy (or --providers=...,agy) to opt in.';
+  }
+  return `Provider "${provider}" is disabled. Restart framin-bridge with --providers=...,${provider} to enable it.`;
+}
 
 const ANSI_ESCAPE_RE =
   /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007]*(?:\u0007|\u001B\\)|[@-Z\\-_])/g;
@@ -125,25 +186,37 @@ function resolveSpawnTarget(binaryPath, args) {
   return { cmd: binaryPath, args };
 }
 
-export function detectProviders() {
+export function detectProviders(enabledProviders = DEFAULT_ENABLED_PROVIDERS) {
   const out = [];
   for (const name of ALLOWED_PROVIDERS) {
+    if (!enabledProviders.has(name)) continue;
     if (resolveCliBinary(name)) out.push(name);
   }
   return out;
 }
 
-function buildMinimalEnv() {
+export function buildMinimalEnv(provider) {
   const env = { NO_COLOR: "1", CI: "1" };
   for (const key of SAFE_ENV_KEYS) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
+  }
+  if (provider === "opencode") {
+    env.OPENCODE_PERMISSION = '{"*":"deny"}';
   }
   return env;
 }
 
 export function buildCliArgs(provider, model, effort) {
   if (provider === "claude") {
-    const args = ["--print", "--tools", "", "--strict-mcp-config", "--output-format", "text"];
+    const args = [
+      "--print",
+      "--tools",
+      "",
+      "--strict-mcp-config",
+      "--disable-slash-commands",
+      "--output-format",
+      "text",
+    ];
     if (effort) args.push("--effort", effort);
     if (model) args.push("--model", model);
     return args;
@@ -379,11 +452,14 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       return;
     }
 
-    fs.mkdirSync(SANDBOX_DIR, { recursive: true });
+    const runDir = createSandboxDir();
+    if (provider === "opencode") {
+      prepareOpenCodeSandbox(runDir);
+    }
     const child = spawn(target.cmd, target.args, {
       shell: false,
-      cwd: SANDBOX_DIR,
-      env: buildMinimalEnv(),
+      cwd: runDir,
+      env: buildMinimalEnv(provider),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -396,6 +472,7 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       child.kill("SIGKILL");
+      cleanupSandboxDir(runDir);
       const err = new Error(`CLI "${provider}" ${args.join(" ")} command timed out.`);
       err.status = 504;
       reject(err);
@@ -411,6 +488,7 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSandboxDir(runDir);
       err.status = 502;
       reject(err);
     });
@@ -418,6 +496,7 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSandboxDir(runDir);
       if (code !== 0) {
         const err = new Error(stderr.trim() || `CLI "${provider}" exited with code ${code}.`);
         err.status = 502;
@@ -487,11 +566,14 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       return;
     }
 
-    fs.mkdirSync(SANDBOX_DIR, { recursive: true });
+    const runDir = createSandboxDir();
+    if (provider === "opencode") {
+      prepareOpenCodeSandbox(runDir);
+    }
     const child = spawn(target.cmd, target.args, {
       shell: false,
-      cwd: SANDBOX_DIR,
-      env: buildMinimalEnv(),
+      cwd: runDir,
+      env: buildMinimalEnv(provider),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -504,6 +586,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       child.kill("SIGKILL");
+      cleanupSandboxDir(runDir);
       const err = new Error(`CLI "${provider}" timed out.`);
       err.status = 504;
       reject(err);
@@ -519,6 +602,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSandboxDir(runDir);
       err.status = 502;
       reject(err);
     });
@@ -526,6 +610,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      cleanupSandboxDir(runDir);
       if (code !== 0) {
         const err = new Error(stderr.trim() || `CLI "${provider}" exited with code ${code}.`);
         err.status = 502;
@@ -552,6 +637,7 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    [BRIDGE_HEADER_NAME]: BRIDGE_HEADER_VALUE,
     "Content-Length": Buffer.byteLength(body, "utf8"),
     ...extraHeaders,
   });
@@ -590,6 +676,10 @@ export function createBridgeServer({
   token,
   port = DEFAULT_PORT,
   allowedOrigins = ALLOWED_ORIGINS,
+  allowDevOrigin = false,
+  enabledProviders = DEFAULT_ENABLED_PROVIDERS,
+  idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS,
+  onIdleShutdown,
   runCli = runCliProcess,
   getProviders = detectProviders,
   getOpenCodeModels = listOpenCodeModels,
@@ -600,14 +690,45 @@ export function createBridgeServer({
     throw new Error(`Bridge token must be at least ${MIN_TOKEN_LENGTH} characters.`);
   }
 
+  const enabledSet = new Set(enabledProviders);
   let runInFlight = false;
+  let modelsInFlight = false;
+  let idleTimer = null;
+  let closed = false;
 
-  return http.createServer(async (req, res) => {
+  const clearIdleTimer = () => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  let server;
+  const resetIdleTimer = () => {
+    clearIdleTimer();
+    if (closed || !idleTimeoutMs || idleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (closed) return;
+      if (runInFlight || modelsInFlight) {
+        resetIdleTimer();
+        return;
+      }
+      if (onIdleShutdown) {
+        onIdleShutdown(server);
+      } else {
+        server.close();
+      }
+    }, idleTimeoutMs);
+    idleTimer.unref?.();
+  };
+
+  server = http.createServer(async (req, res) => {
     const origin = req.headers.origin;
     const corsHeaders = { Vary: "Origin" };
 
     if (origin !== undefined) {
-      if (!allowedOrigins.has(origin)) {
+      if (!isOriginAllowed(origin, { allowedOrigins, allowDevOrigin })) {
         sendJson(res, 403, { ok: false, error: "Origin not allowed." }, corsHeaders);
         return;
       }
@@ -617,6 +738,7 @@ export function createBridgeServer({
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         ...corsHeaders,
+        [BRIDGE_HEADER_NAME]: BRIDGE_HEADER_VALUE,
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers": "Content-Type, Authorization",
         "Access-Control-Allow-Private-Network": "true",
@@ -632,6 +754,8 @@ export function createBridgeServer({
       return;
     }
 
+    resetIdleTimer();
+
     let reqUrl;
     try {
       reqUrl = new URL(req.url || "/", `http://${HOST}:${port}`);
@@ -642,7 +766,20 @@ export function createBridgeServer({
     const urlPath = reqUrl.pathname;
 
     if (req.method === "GET" && urlPath === "/health") {
-      sendJson(res, 200, { ok: true, version: VERSION, port, providers: getProviders() }, corsHeaders);
+      const providers = getProviders(enabledSet).filter((p) => enabledSet.has(p));
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          version: VERSION,
+          port,
+          pid: process.pid,
+          enabledProviders: [...enabledSet],
+          providers,
+        },
+        corsHeaders
+      );
       return;
     }
 
@@ -657,6 +794,15 @@ export function createBridgeServer({
         );
         return;
       }
+      if (!enabledSet.has(provider)) {
+        sendJson(res, 403, { ok: false, error: disabledProviderMessage(provider) }, corsHeaders);
+        return;
+      }
+      if (modelsInFlight) {
+        sendJson(res, 429, { ok: false, error: "Another models request is already running" }, corsHeaders);
+        return;
+      }
+      modelsInFlight = true;
       try {
         const models =
           provider === "opencode"
@@ -667,6 +813,9 @@ export function createBridgeServer({
         sendJson(res, 200, { ok: true, models }, corsHeaders);
       } catch (err) {
         sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);
+      } finally {
+        modelsInFlight = false;
+        resetIdleTimer();
       }
       return;
     }
@@ -683,6 +832,10 @@ export function createBridgeServer({
       const provider = typeof body?.provider === "string" ? body.provider.trim() : "";
       if (!ALLOWED_PROVIDERS.has(provider)) {
         sendJson(res, 400, { ok: false, error: "Unsupported provider." }, corsHeaders);
+        return;
+      }
+      if (!enabledSet.has(provider)) {
+        sendJson(res, 403, { ok: false, error: disabledProviderMessage(provider) }, corsHeaders);
         return;
       }
 
@@ -724,12 +877,21 @@ export function createBridgeServer({
         sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);
       } finally {
         runInFlight = false;
+        resetIdleTimer();
       }
       return;
     }
 
     sendJson(res, 404, { ok: false, error: "Not found." }, corsHeaders);
   });
+
+  server.on("listening", resetIdleTimer);
+  server.on("close", () => {
+    closed = true;
+    clearIdleTimer();
+  });
+
+  return server;
 }
 
 function readState() {
@@ -762,7 +924,28 @@ async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+async function probeBridgeIdentity(port = DEFAULT_PORT) {
+  try {
+    const res = await fetch(`http://${HOST}:${port}/health`, {
+      method: "OPTIONS",
+      signal: AbortSignal.timeout(1500),
+    });
+    return res.headers.get(BRIDGE_HEADER_NAME.toLowerCase()) === BRIDGE_HEADER_VALUE
+      ? "framin-bridge"
+      : "other-service";
+  } catch {
+    return "none";
+  }
+}
+
 async function checkHealth(token, port = DEFAULT_PORT) {
+  const identity = await probeBridgeIdentity(port);
+  if (identity === "other-service") {
+    return { conflict: true };
+  }
+  if (identity === "none") {
+    return null;
+  }
   try {
     const res = await fetch(`http://${HOST}:${port}/health`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -781,44 +964,158 @@ async function stopDaemon({ quiet = false } = {}) {
     if (!quiet) console.log("framin-bridge is not running.");
     return;
   }
+  const port = state.port || DEFAULT_PORT;
+  let verified = false;
   if (isPidAlive(state.pid)) {
-    try {
-      process.kill(state.pid, "SIGTERM");
-    } catch {
-      // ignore race
-    }
-    for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
-    if (isPidAlive(state.pid)) {
+    const health = await checkHealth(state.token, port);
+    if (health && !health.conflict && health.ok && health.pid === state.pid) {
+      verified = true;
       try {
-        process.kill(state.pid, "SIGKILL");
+        process.kill(state.pid, "SIGTERM");
       } catch {
         // ignore race
+      }
+      for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
+      if (isPidAlive(state.pid)) {
+        try {
+          process.kill(state.pid, "SIGKILL");
+        } catch {
+          // ignore race
+        }
       }
     }
   }
   removeState();
-  if (!quiet) console.log(`Stopped framin-bridge (pid ${state.pid}).`);
+  if (!quiet) {
+    if (verified) {
+      console.log(`Stopped framin-bridge (pid ${state.pid}).`);
+    } else {
+      console.log(
+        `Removed stale state file (pid ${state.pid} did not respond as framin-bridge on port ${port}).`
+      );
+    }
+  }
 }
 
-function parseTokenArg(args) {
+export function parseStartFlags(args = []) {
+  let token = "";
+  let tokenStdin = false;
+  let allowDevOrigin = false;
+  let allowOpenCode = false;
+  let allowAgy = false;
+  let providersList = null;
+  let idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS;
+
   for (let i = 0; i < args.length; i += 1) {
-    if (args[i].startsWith("--token=")) return args[i].slice("--token=".length).trim();
-    if (args[i] === "--token" && args[i + 1]) return args[i + 1].trim();
+    const arg = args[i];
+    if (arg.startsWith("--token=")) {
+      token = arg.slice("--token=".length).trim();
+    } else if (arg === "--token" && args[i + 1]) {
+      token = args[++i].trim();
+    } else if (arg === "--token-stdin") {
+      tokenStdin = true;
+    } else if (arg === "--allow-dev-origin") {
+      allowDevOrigin = true;
+    } else if (arg === "--allow-opencode") {
+      allowOpenCode = true;
+    } else if (arg === "--allow-agy") {
+      allowAgy = true;
+    } else if (arg.startsWith("--providers=")) {
+      providersList = arg.slice("--providers=".length);
+    } else if (arg === "--providers" && args[i + 1] !== undefined) {
+      providersList = args[++i];
+    } else if (arg.startsWith("--idle-timeout-ms=")) {
+      const raw = Number(arg.slice("--idle-timeout-ms=".length));
+      if (!Number.isInteger(raw) || raw < 0) {
+        throw new Error("--idle-timeout-ms must be a non-negative integer.");
+      }
+      idleTimeoutMs = raw;
+    } else if (arg === "--idle-timeout-ms" && args[i + 1] !== undefined) {
+      const raw = Number(args[++i]);
+      if (!Number.isInteger(raw) || raw < 0) {
+        throw new Error("--idle-timeout-ms must be a non-negative integer.");
+      }
+      idleTimeoutMs = raw;
+    }
   }
-  return "";
+
+  let enabledProviders;
+  if (providersList !== null) {
+    const items = providersList
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (items.length === 0) {
+      throw new Error("--providers must specify at least one provider.");
+    }
+    for (const item of items) {
+      if (!ALLOWED_PROVIDERS.has(item)) {
+        throw new Error(`Unsupported provider in --providers: "${item}".`);
+      }
+    }
+    enabledProviders = new Set(items);
+  } else {
+    enabledProviders = new Set(DEFAULT_ENABLED_PROVIDERS);
+  }
+  if (allowOpenCode) enabledProviders.add("opencode");
+  if (allowAgy) enabledProviders.add("agy");
+
+  return { token, tokenStdin, allowDevOrigin, enabledProviders, idleTimeoutMs };
+}
+
+function readTokenFromStdin() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on("data", (chunk) => chunks.push(chunk));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks).toString("utf8").trim()));
+    process.stdin.on("error", reject);
+  });
 }
 
 async function startDaemon(args) {
-  const token = parseTokenArg(args);
+  let flags;
+  try {
+    flags = parseStartFlags(args);
+  } catch (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+
+  let token = flags.token;
+  if (!token && flags.tokenStdin) {
+    token = await readTokenFromStdin();
+  }
+  if (!token && process.env.FRAMIN_BRIDGE_TOKEN) {
+    token = process.env.FRAMIN_BRIDGE_TOKEN.trim();
+  }
   if (!token || token.length < MIN_TOKEN_LENGTH) {
-    console.error(`Usage: framin-bridge start --token=<token> (at least ${MIN_TOKEN_LENGTH} chars)`);
+    console.error(
+      `Usage: framin-bridge start (--token=<token> | --token-stdin | FRAMIN_BRIDGE_TOKEN env) [--allow-opencode] [--allow-agy] [--providers=...] [--allow-dev-origin] (token >= ${MIN_TOKEN_LENGTH} chars)`
+    );
     process.exit(1);
   }
 
   if (readState()) await stopDaemon({ quiet: true });
 
-  const scriptPath = fileURLToPath(import.meta.url);
-  const child = spawn(process.execPath, [scriptPath, "--serve"], {
+  const existingIdentity = await probeBridgeIdentity(DEFAULT_PORT);
+  if (existingIdentity === "other-service") {
+    console.error(
+      `Port ${DEFAULT_PORT} is already occupied by another service. Aborting without sending your token.`
+    );
+    process.exit(1);
+  }
+
+  const serveArgs = [
+    fileURLToPath(import.meta.url),
+    "--serve",
+    `--providers=${[...flags.enabledProviders].join(",")}`,
+    ...(flags.allowDevOrigin ? ["--allow-dev-origin"] : []),
+    ...(flags.idleTimeoutMs !== DEFAULT_IDLE_TIMEOUT_MS
+      ? [`--idle-timeout-ms=${flags.idleTimeoutMs}`]
+      : []),
+  ];
+
+  const child = spawn(process.execPath, serveArgs, {
     detached: true,
     stdio: "ignore",
     shell: false,
@@ -833,9 +1130,23 @@ async function startDaemon(args) {
 
   for (let i = 0; i < 30; i += 1) {
     const health = await checkHealth(token, DEFAULT_PORT);
+    if (health?.conflict) {
+      console.error(
+        `Port ${DEFAULT_PORT} is already occupied by another service. Aborting without sending your token.`
+      );
+      try {
+        process.kill(child.pid, "SIGTERM");
+      } catch {
+        // ignore race
+      }
+      removeState();
+      process.exit(1);
+    }
     if (health?.ok) {
       const list = health.providers?.length ? health.providers.join(", ") : "none";
-      console.log(`framin-bridge v${VERSION} running at http://${HOST}:${DEFAULT_PORT} (pid ${child.pid}) · CLIs: ${list}`);
+      console.log(
+        `framin-bridge v${VERSION} running at http://${HOST}:${DEFAULT_PORT} (pid ${child.pid}) · CLIs: ${list}`
+      );
       return;
     }
     await sleep(100);
@@ -854,20 +1165,48 @@ async function showStatus() {
   }
   const alive = isPidAlive(state.pid);
   const health = alive ? await checkHealth(state.token, state.port || DEFAULT_PORT) : null;
-  if (alive && health?.ok) {
+  if (alive && health && !health.conflict && health.ok) {
     const list = health.providers?.length ? health.providers.join(", ") : "none";
-    console.log(`framin-bridge: running (pid ${state.pid}, port ${state.port || DEFAULT_PORT}, CLIs: ${list})`);
+    console.log(
+      `framin-bridge: running (pid ${state.pid}, port ${state.port || DEFAULT_PORT}, CLIs: ${list})`
+    );
+    return;
+  }
+  if (health?.conflict) {
+    console.log(`framin-bridge: port ${state.port || DEFAULT_PORT} occupied by another service`);
     return;
   }
   console.log(`framin-bridge: stale state file (pid ${state.pid} not responding)`);
 }
 
-function runServer() {
+function runServer(args = []) {
+  const flags = parseStartFlags(args);
   const token = process.env.FRAMIN_BRIDGE_TOKEN || "";
   delete process.env.FRAMIN_BRIDGE_TOKEN;
-  const server = createBridgeServer({ token, port: DEFAULT_PORT });
+  let shuttingDown = false;
+  let server;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    cleanupAllSandboxDirs();
+    if (readState()?.pid === process.pid) {
+      removeState();
+    }
+    if (server) {
+      server.close(() => process.exit(0));
+    } else {
+      process.exit(0);
+    }
+  };
+  server = createBridgeServer({
+    token,
+    port: DEFAULT_PORT,
+    allowDevOrigin: flags.allowDevOrigin,
+    enabledProviders: flags.enabledProviders,
+    idleTimeoutMs: flags.idleTimeoutMs,
+    onIdleShutdown: shutdown,
+  });
   server.listen(DEFAULT_PORT, HOST);
-  const shutdown = () => server.close(() => process.exit(0));
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 }
@@ -875,7 +1214,7 @@ function runServer() {
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (command === "--serve") {
-    runServer();
+    runServer(rest);
   } else if (command === "start") {
     await startDaemon(rest);
   } else if (command === "stop") {
@@ -883,7 +1222,9 @@ async function main() {
   } else if (command === "status") {
     await showStatus();
   } else {
-    console.log("Usage: framin-bridge <start --token=<token> | stop | status>");
+    console.log(
+      "Usage: framin-bridge <start (--token=<token> | --token-stdin | FRAMIN_BRIDGE_TOKEN) [--allow-opencode] [--allow-agy] [--providers=...] [--allow-dev-origin] | stop | status>"
+    );
     process.exit(command ? 1 : 0);
   }
 }

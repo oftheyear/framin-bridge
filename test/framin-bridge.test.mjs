@@ -7,14 +7,24 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ALLOWED_PROVIDERS,
+  BRIDGE_HEADER_NAME,
+  BRIDGE_HEADER_VALUE,
   buildCliArgs,
   buildCliStdin,
+  buildMinimalEnv,
+  cleanupSandboxDir,
   createBridgeServer,
+  createSandboxDir,
+  DEFAULT_ENABLED_PROVIDERS,
   extractCliOutput,
   isDirectEntrypoint,
+  MODEL_RE,
+  OPENCODE_DENY_CONFIG,
   parseAgyModelsOutput,
   parseCodexModelsPayload,
   parseOpenCodeModelsOutput,
+  parseStartFlags,
+  prepareOpenCodeSandbox,
   VERSION,
 } from "../bin/framin-bridge.mjs";
 
@@ -30,6 +40,7 @@ describe("framin-bridge HTTP server", () => {
     server = createBridgeServer({
       token: TEST_TOKEN,
       port: 4317,
+      enabledProviders: ALLOWED_PROVIDERS,
       getProviders: () => ["claude", "codex", "opencode", "agy"],
       getOpenCodeModels: async () => ["opencode/gpt-5", "anthropic/claude-sonnet-4"],
       getAgyModels: async () => [
@@ -54,13 +65,8 @@ describe("framin-bridge HTTP server", () => {
     await new Promise((resolve) => server.close(resolve));
   });
 
-  it("handles OPTIONS preflight with Private Network Access header for allowed origins", async () => {
-    for (const origin of [
-      "https://framin.studio",
-      "https://www.framin.studio",
-      "http://127.0.0.1:5173",
-      "http://localhost:5173",
-    ]) {
+  it("allows only production origins by default and dev origins only with allowDevOrigin", async () => {
+    for (const origin of ["https://framin.studio", "https://www.framin.studio"]) {
       const res = await fetch(`${baseUrl}/run`, {
         method: "OPTIONS",
         headers: { Origin: origin },
@@ -68,8 +74,44 @@ describe("framin-bridge HTTP server", () => {
       assert.equal(res.status, 204);
       assert.equal(res.headers.get("access-control-allow-origin"), origin);
       assert.equal(res.headers.get("access-control-allow-private-network"), "true");
+      assert.equal(res.headers.get(BRIDGE_HEADER_NAME.toLowerCase()), BRIDGE_HEADER_VALUE);
       assert.equal(res.headers.get("vary"), "Origin");
       assert.match(res.headers.get("access-control-allow-headers") || "", /Authorization/);
+    }
+
+    for (const devOrigin of ["http://127.0.0.1:5173", "http://localhost:5173"]) {
+      const blocked = await fetch(`${baseUrl}/run`, {
+        method: "OPTIONS",
+        headers: { Origin: devOrigin },
+      });
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.headers.get("access-control-allow-origin"), null);
+    }
+
+    const devServer = createBridgeServer({
+      token: TEST_TOKEN,
+      port: 4317,
+      allowDevOrigin: true,
+      getProviders: () => ["claude"],
+    });
+    await new Promise((resolve) => devServer.listen(0, "127.0.0.1", resolve));
+    const devUrl = `http://127.0.0.1:${devServer.address().port}`;
+    try {
+      for (const devOrigin of ["http://127.0.0.1:5173", "http://localhost:3000"]) {
+        const res = await fetch(`${devUrl}/run`, {
+          method: "OPTIONS",
+          headers: { Origin: devOrigin },
+        });
+        assert.equal(res.status, 204);
+        assert.equal(res.headers.get("access-control-allow-origin"), devOrigin);
+      }
+      const evil = await fetch(`${devUrl}/run`, {
+        method: "OPTIONS",
+        headers: { Origin: "http://evil.localhost.com" },
+      });
+      assert.equal(evil.status, 403);
+    } finally {
+      await new Promise((resolve) => devServer.close(resolve));
     }
   });
 
@@ -90,11 +132,16 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(preflight.status, 403);
   });
 
-  it("enforces Bearer token auth with 401 on missing or wrong token", async () => {
+  it("returns X-Framin-Bridge header on OPTIONS /health and 401 responses", async () => {
+    const probe = await fetch(`${baseUrl}/health`, { method: "OPTIONS" });
+    assert.equal(probe.status, 204);
+    assert.equal(probe.headers.get(BRIDGE_HEADER_NAME.toLowerCase()), BRIDGE_HEADER_VALUE);
+
     const missing = await fetch(`${baseUrl}/health`, {
       headers: { Origin: ALLOWED_ORIGIN },
     });
     assert.equal(missing.status, 401);
+    assert.equal(missing.headers.get(BRIDGE_HEADER_NAME.toLowerCase()), BRIDGE_HEADER_VALUE);
 
     const wrong = await fetch(`${baseUrl}/health`, {
       headers: {
@@ -103,15 +150,17 @@ describe("framin-bridge HTTP server", () => {
       },
     });
     assert.equal(wrong.status, 401);
+    assert.equal(wrong.headers.get(BRIDGE_HEADER_NAME.toLowerCase()), BRIDGE_HEADER_VALUE);
   });
 
-  it("exposes v1.1.2 and the strict provider whitelist", () => {
-    assert.equal(VERSION, "1.1.2");
+  it("exposes v1.2.0 and strict default/opt-in provider sets", () => {
+    assert.equal(VERSION, "1.2.0");
     assert.deepEqual([...ALLOWED_PROVIDERS], ["claude", "codex", "opencode", "agy"]);
+    assert.deepEqual([...DEFAULT_ENABLED_PROVIDERS], ["claude", "codex"]);
     assert.equal(ALLOWED_PROVIDERS.has("gemini"), false);
   });
 
-  it("returns ok, version, port, and installed providers from GET /health", async () => {
+  it("returns ok, version, port, pid, enabledProviders, and installed providers from GET /health", async () => {
     const res = await fetch(`${baseUrl}/health`, {
       headers: {
         Origin: ALLOWED_ORIGIN,
@@ -123,8 +172,67 @@ describe("framin-bridge HTTP server", () => {
       ok: true,
       version: VERSION,
       port: 4317,
+      pid: process.pid,
+      enabledProviders: ["claude", "codex", "opencode", "agy"],
       providers: ["claude", "codex", "opencode", "agy"],
     });
+  });
+
+  it("disables opencode and agy by default with HTTP 403 and excludes them from /health providers", async () => {
+    const defaultServer = createBridgeServer({
+      token: TEST_TOKEN,
+      port: 4317,
+      getProviders: () => ["claude", "codex", "opencode", "agy"],
+      runCli: async (args) => ({ text: "ok", provider: args.provider, model: null }),
+      getOpenCodeModels: async () => ["opencode/gpt-5"],
+      getAgyModels: async () => [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+    });
+    await new Promise((resolve) => defaultServer.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${defaultServer.address().port}`;
+    const headers = {
+      Origin: ALLOWED_ORIGIN,
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      "Content-Type": "application/json",
+    };
+
+    try {
+      const health = await (await fetch(`${url}/health`, { headers })).json();
+      assert.deepEqual(health.enabledProviders, ["claude", "codex"]);
+      assert.deepEqual(health.providers, ["claude", "codex"]);
+
+      const runOpenCode = await fetch(`${url}/run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ provider: "opencode", prompt: "hi" }),
+      });
+      assert.equal(runOpenCode.status, 403);
+      assert.match((await runOpenCode.json()).error, /--allow-opencode/);
+
+      const runAgy = await fetch(`${url}/run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ provider: "agy", prompt: "hi" }),
+      });
+      assert.equal(runAgy.status, 403);
+      assert.match((await runAgy.json()).error, /--allow-agy/);
+
+      const modelsOpenCode = await fetch(`${url}/models?provider=opencode`, { headers });
+      assert.equal(modelsOpenCode.status, 403);
+      assert.match((await modelsOpenCode.json()).error, /--allow-opencode/);
+
+      const modelsAgy = await fetch(`${url}/models?provider=agy`, { headers });
+      assert.equal(modelsAgy.status, 403);
+      assert.match((await modelsAgy.json()).error, /--allow-agy/);
+
+      const runClaude = await fetch(`${url}/run`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ provider: "claude", prompt: "hi" }),
+      });
+      assert.equal(runClaude.status, 200);
+    } finally {
+      await new Promise((resolve) => defaultServer.close(resolve));
+    }
   });
 
   it("accepts all whitelisted providers and rejects non-whitelisted providers on POST /run", async () => {
@@ -159,21 +267,27 @@ describe("framin-bridge HTTP server", () => {
     }
   });
 
-  it("validates optional model identifier strictly against safe regex", async () => {
-    const bad = await fetch(`${baseUrl}/run`, {
-      method: "POST",
-      headers: {
-        Origin: ALLOWED_ORIGIN,
-        Authorization: `Bearer ${TEST_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        provider: "claude",
-        model: "claude; rm -rf /",
-        prompt: "hi",
-      }),
-    });
-    assert.equal(bad.status, 400);
+  it("validates optional model identifier strictly against safe regex and rejects leading dashes", async () => {
+    assert.equal(MODEL_RE.test("--dangerously-skip-permissions"), false);
+    assert.equal(MODEL_RE.test("-m"), false);
+    assert.equal(MODEL_RE.test("claude-sonnet-4-20250514"), true);
+
+    for (const badModel of ["claude; rm -rf /", "-m", "--dangerously-skip-permissions"]) {
+      const bad = await fetch(`${baseUrl}/run`, {
+        method: "POST",
+        headers: {
+          Origin: ALLOWED_ORIGIN,
+          Authorization: `Bearer ${TEST_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider: "claude",
+          model: badModel,
+          prompt: "hi",
+        }),
+      });
+      assert.equal(bad.status, 400);
+    }
 
     const good = await fetch(`${baseUrl}/run`, {
       method: "POST",
@@ -401,6 +515,83 @@ describe("framin-bridge HTTP server", () => {
       await new Promise((resolve) => concurrentServer.close(resolve));
     }
   });
+
+  it("enforces single-flight concurrency on GET /models with 429 and releases lock in finally", async () => {
+    let releaseFirst;
+    let calls = 0;
+    const gate = new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    const modelsServer = createBridgeServer({
+      token: TEST_TOKEN,
+      port: 4317,
+      getCodexModels: async () => {
+        calls += 1;
+        if (calls === 1) await gate;
+        return [{ id: "gpt-5.4", label: "GPT-5.4" }];
+      },
+    });
+    await new Promise((resolve) => modelsServer.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${modelsServer.address().port}/models?provider=codex`;
+    const headers = {
+      Origin: ALLOWED_ORIGIN,
+      Authorization: `Bearer ${TEST_TOKEN}`,
+    };
+
+    try {
+      const firstPromise = fetch(url, { headers });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const secondRes = await fetch(url, { headers });
+      assert.equal(secondRes.status, 429);
+      assert.deepEqual(await secondRes.json(), {
+        ok: false,
+        error: "Another models request is already running",
+      });
+
+      releaseFirst();
+      const firstRes = await firstPromise;
+      assert.equal(firstRes.status, 200);
+
+      const thirdRes = await fetch(url, { headers });
+      assert.equal(thirdRes.status, 200);
+    } finally {
+      await new Promise((resolve) => modelsServer.close(resolve));
+    }
+  });
+
+  it("triggers idle auto-shutdown after inactivity and resets on authenticated requests", async () => {
+    let shutdownCount = 0;
+    let resolveShutdown;
+    const shutdownPromise = new Promise((resolve) => {
+      resolveShutdown = resolve;
+    });
+
+    const idleServer = createBridgeServer({
+      token: TEST_TOKEN,
+      port: 4317,
+      idleTimeoutMs: 80,
+      onIdleShutdown: () => {
+        shutdownCount += 1;
+        idleServer.close(resolveShutdown);
+      },
+      getProviders: () => ["claude"],
+    });
+    await new Promise((resolve) => idleServer.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${idleServer.address().port}/health`;
+    const headers = {
+      Origin: ALLOWED_ORIGIN,
+      Authorization: `Bearer ${TEST_TOKEN}`,
+    };
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const ping = await fetch(url, { headers });
+    assert.equal(ping.status, 200);
+    assert.equal(shutdownCount, 0);
+
+    await shutdownPromise;
+    assert.equal(shutdownCount, 1);
+  });
 });
 
 describe("framin-bridge CLI helpers", () => {
@@ -410,6 +601,7 @@ describe("framin-bridge CLI helpers", () => {
       "--tools",
       "",
       "--strict-mcp-config",
+      "--disable-slash-commands",
       "--output-format",
       "text",
     ]);
@@ -418,6 +610,7 @@ describe("framin-bridge CLI helpers", () => {
       "--tools",
       "",
       "--strict-mcp-config",
+      "--disable-slash-commands",
       "--output-format",
       "text",
       "--effort",
@@ -631,5 +824,39 @@ describe("framin-bridge CLI helpers", () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("parses opt-in provider, token-stdin, dev-origin, and idle timeout flags", () => {
+    const def = parseStartFlags(["--token=1234567890abcdef"]);
+    assert.deepEqual([...def.enabledProviders], ["claude", "codex"]);
+    assert.equal(def.allowDevOrigin, false);
+    assert.equal(def.tokenStdin, false);
+
+    const optIn = parseStartFlags(["--token-stdin", "--allow-opencode", "--allow-agy", "--allow-dev-origin", "--idle-timeout-ms=5000"]);
+    assert.deepEqual([...optIn.enabledProviders], ["claude", "codex", "opencode", "agy"]);
+    assert.equal(optIn.tokenStdin, true);
+    assert.equal(optIn.allowDevOrigin, true);
+    assert.equal(optIn.idleTimeoutMs, 5000);
+
+    const explicit = parseStartFlags(["--providers=claude,opencode"]);
+    assert.deepEqual([...explicit.enabledProviders], ["claude", "opencode"]);
+
+    assert.throws(() => parseStartFlags(["--providers=bash"]), /Unsupported provider/);
+    assert.throws(() => parseStartFlags(["--providers="]), /at least one provider/);
+  });
+
+  it("writes deny-all opencode.jsonc and sets OPENCODE_PERMISSION for opencode", () => {
+    assert.equal(buildMinimalEnv("opencode").OPENCODE_PERMISSION, '{"*":"deny"}');
+    assert.equal(buildMinimalEnv("claude").OPENCODE_PERMISSION, undefined);
+
+    const dir = createSandboxDir();
+    try {
+      const cfgPath = prepareOpenCodeSandbox(dir);
+      assert.equal(fs.readFileSync(cfgPath, "utf8"), OPENCODE_DENY_CONFIG);
+      assert.deepEqual(JSON.parse(OPENCODE_DENY_CONFIG).permission, { "*": "deny" });
+    } finally {
+      cleanupSandboxDir(dir);
+    }
+    assert.equal(fs.existsSync(dir), false);
   });
 });
