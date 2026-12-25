@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ALLOWED_PROVIDERS,
   buildCliArgs,
   buildCliStdin,
   createBridgeServer,
   extractCliOutput,
+  isDirectEntrypoint,
   parseOpenCodeModelsOutput,
   VERSION,
 } from "../bin/framin-bridge.mjs";
@@ -89,8 +95,8 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(wrong.status, 401);
   });
 
-  it("exposes v1.1.0 and the strict provider whitelist", () => {
-    assert.equal(VERSION, "1.1.0");
+  it("exposes v1.1.1 and the strict provider whitelist", () => {
+    assert.equal(VERSION, "1.1.1");
     assert.deepEqual([...ALLOWED_PROVIDERS], ["claude", "codex", "opencode", "agy"]);
     assert.equal(ALLOWED_PROVIDERS.has("gemini"), false);
   });
@@ -492,5 +498,53 @@ describe("framin-bridge CLI helpers", () => {
       "anthropic/claude-sonnet-4",
       "openai/o4-mini:free",
     ]);
+  });
+
+  it("resolves symlinked bin entrypoints via realpathSync with path.resolve fallback", () => {
+    const realScript = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../bin/framin-bridge.mjs"
+    );
+    const moduleUrl = pathToFileURL(realScript).href;
+    const symlinkBin = path.resolve(path.dirname(realScript), "../node_modules/.bin/framin-bridge");
+
+    assert.equal(
+      isDirectEntrypoint(symlinkBin, moduleUrl, (p) =>
+        path.resolve(p) === symlinkBin ? realScript : path.resolve(p)
+      ),
+      true
+    );
+    assert.equal(
+      isDirectEntrypoint("/other/script.mjs", moduleUrl, (p) => path.resolve(p)),
+      false
+    );
+    assert.equal(isDirectEntrypoint("", moduleUrl), false);
+    assert.equal(
+      isDirectEntrypoint(realScript, moduleUrl, () => {
+        throw new Error("EACCES");
+      }),
+      true
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "framin-bridge-symlink-"));
+    try {
+      const linkPath = path.join(tmpDir, "framin-bridge-link.mjs");
+      let entryPath = realScript;
+      try {
+        fs.symlinkSync(realScript, linkPath, "file");
+        entryPath = linkPath;
+      } catch (err) {
+        if (err?.code !== "EPERM" && err?.code !== "EACCES") throw err;
+      }
+      const res = spawnSync(process.execPath, [entryPath], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 5000,
+      });
+      assert.equal(res.status, 0);
+      assert.match(res.stdout, /Usage: framin-bridge/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

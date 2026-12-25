@@ -12,9 +12,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
-export const VERSION = "1.1.0";
+export const VERSION = "1.1.1";
 export const HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
 export const STATE_FILE = path.join(os.homedir(), ".framin-bridge.json");
@@ -748,8 +748,27 @@ async function main() {
   }
 }
 
-const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isEntrypoint) {
+function safeRealpath(filePath, realpathSync = fs.realpathSync) {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+export function isDirectEntrypoint(
+  argv1 = process.argv[1],
+  moduleUrl = import.meta.url,
+  realpathSync = fs.realpathSync
+) {
+  if (!argv1) return false;
+  return (
+    safeRealpath(fileURLToPath(moduleUrl), realpathSync) ===
+    safeRealpath(argv1, realpathSync)
+  );
+}
+
+if (isDirectEntrypoint()) {
   main().catch((err) => {
     console.error(err.message);
     process.exit(1);
