@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -30,6 +30,7 @@ import {
   parseStartFlags,
   prepareOpenCodeSandbox,
   probeRunningBridge,
+  registerActiveChild,
   VERSION,
 } from "../bin/framin-bridge.mjs";
 
@@ -158,8 +159,8 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(wrong.headers.get(BRIDGE_HEADER_NAME.toLowerCase()), BRIDGE_HEADER_VALUE);
   });
 
-  it("exposes v1.2.1 and strict default/opt-in provider sets", () => {
-    assert.equal(VERSION, "1.2.1");
+  it("exposes v1.2.2 and strict default/opt-in provider sets", () => {
+    assert.equal(VERSION, "1.2.2");
     assert.deepEqual([...ALLOWED_PROVIDERS], ["claude", "codex", "opencode", "agy"]);
     assert.deepEqual([...DEFAULT_ENABLED_PROVIDERS], ["claude"]);
     assert.equal(ALLOWED_PROVIDERS.has("gemini"), false);
@@ -196,7 +197,7 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(status, 403);
   });
 
-  it("rate limits failed Bearer auth attempts with HTTP 429 and Retry-After", async () => {
+  it("rate limits failed Authorization attempts with HTTP 429 while never locking out valid tokens or missing headers", async () => {
     let clock = 1_000_000;
     const rlServer = createBridgeServer({
       token: TEST_TOKEN,
@@ -207,6 +208,13 @@ describe("framin-bridge HTTP server", () => {
     await new Promise((resolve) => rlServer.listen(0, "127.0.0.1", resolve));
     const url = `http://127.0.0.1:${rlServer.address().port}/health`;
     try {
+      // Missing Authorization headers must NOT count toward lockout.
+      for (let i = 0; i < 25; i += 1) {
+        const res = await fetch(url);
+        assert.equal(res.status, 401);
+      }
+
+      // First 20 invalid Authorization headers return 401.
       for (let i = 0; i < 20; i += 1) {
         const res = await fetch(url, {
           headers: { Authorization: "Bearer wrong-token-0000000000000000" },
@@ -214,29 +222,44 @@ describe("framin-bridge HTTP server", () => {
         assert.equal(res.status, 401);
       }
 
+      // 21st invalid Authorization header hits lockout (429).
       const blocked = await fetch(url, {
-        headers: { Authorization: `Bearer ${TEST_TOKEN}` },
+        headers: { Authorization: "Bearer wrong-token-0000000000000000" },
       });
       assert.equal(blocked.status, 429);
       assert.equal(blocked.headers.get("retry-after"), "60");
 
-      clock += 61_000;
-      const recovered = await fetch(url, {
+      // Valid token MUST still succeed even during lockout.
+      const validDuringLockout = await fetch(url, {
         headers: { Authorization: `Bearer ${TEST_TOKEN}` },
       });
-      assert.equal(recovered.status, 200);
+      assert.equal(validDuringLockout.status, 200);
+
+      // Bad token recovers after the window advances.
+      clock += 61_000;
+      const afterReset = await fetch(url, {
+        headers: { Authorization: "Bearer wrong-token-0000000000000000" },
+      });
+      assert.equal(afterReset.status, 401);
     } finally {
       await new Promise((resolve) => rlServer.close(resolve));
     }
   });
 
-  it("supports authenticated POST /shutdown and cleans up per-run temp directories", async () => {
+  it("supports authenticated POST /shutdown, terminates active child CLI, and cleans up temp directories", async () => {
     let shutdownCalled = false;
     let resolveShutdown;
     const done = new Promise((resolve) => {
       resolveShutdown = resolve;
     });
     const tempDir = createSandboxDir();
+    const activeChild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+      ...(process.platform !== "win32" ? { detached: true } : {}),
+    });
+    const childClosed = new Promise((resolve) => activeChild.once("close", resolve));
+    registerActiveChild(activeChild);
 
     const shutServer = createBridgeServer({
       token: TEST_TOKEN,
@@ -261,7 +284,7 @@ describe("framin-bridge HTTP server", () => {
     });
     assert.equal(ok.status, 200);
     assert.deepEqual(await ok.json(), { ok: true });
-    await done;
+    await Promise.all([done, childClosed]);
     assert.equal(shutdownCalled, true);
     assert.equal(fs.existsSync(tempDir), false);
   });
@@ -766,6 +789,7 @@ describe("framin-bridge CLI helpers", () => {
     ]);
 
     assert.deepEqual(buildCliArgs("agy"), [
+      "--sandbox",
       "--input-format",
       "stream-json",
       "--output-format",
@@ -773,6 +797,7 @@ describe("framin-bridge CLI helpers", () => {
       "--disable-slash-commands",
     ]);
     assert.deepEqual(buildCliArgs("agy", "gemini-4-neon", "medium"), [
+      "--sandbox",
       "--input-format",
       "stream-json",
       "--output-format",
@@ -973,9 +998,11 @@ describe("framin-bridge CLI helpers", () => {
   });
 
   it("hardens claude and opencode envs and builds minimal daemon env", () => {
-    assert.equal(buildMinimalEnv("claude").CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+    const claudeEnv = buildMinimalEnv("claude");
+    assert.equal(claudeEnv.CLAUDE_CODE_DISABLE_FILE_MENTIONS, "1");
+    assert.equal(claudeEnv.CLAUDE_CODE_DISABLE_CLAUDE_MDS, "1");
     assert.equal(buildMinimalEnv("opencode").OPENCODE_PERMISSION, '{"*":"deny"}');
-    assert.equal(buildMinimalEnv("claude").OPENCODE_PERMISSION, undefined);
+    assert.equal(claudeEnv.OPENCODE_PERMISSION, undefined);
 
     const daemonEnv = buildDaemonEnv("tok-secret-1234567890", {
       PATH: "/usr/bin",
@@ -1010,54 +1037,48 @@ describe("framin-bridge CLI helpers", () => {
     assert.equal(Buffer.concat(chunks).toString("utf8"), "abcdefgh");
   });
 
-  it("detects legacy v1.1.x bridge daemons safely without leaking tokens to other services", async () => {
-    const callsNoLegacy = [];
+  it("never sends a Bearer token when OPTIONS /health omits X-Framin-Bridge", async () => {
+    const calls = [];
     const conflictRes = await probeRunningBridge({
       token: TEST_TOKEN,
       port: 4317,
-      allowLegacyTokenProbe: false,
       fetchImpl: async (url, init) => {
-        callsNoLegacy.push({ url, method: init?.method || "GET" });
+        calls.push({ url, method: init?.method || "GET", headers: init?.headers });
         return { ok: true, headers: new Headers() };
       },
     });
     assert.equal(conflictRes.status, "other-service");
-    assert.deepEqual(callsNoLegacy, [{ url: "http://127.0.0.1:4317/health", method: "OPTIONS" }]);
+    assert.deepEqual(calls, [{ url: "http://127.0.0.1:4317/health", method: "OPTIONS", headers: undefined }]);
 
-    const legacyRes = await probeRunningBridge({
+    const bridgeCalls = [];
+    const bridgeRes = await probeRunningBridge({
       token: TEST_TOKEN,
       port: 4317,
-      allowLegacyTokenProbe: true,
-      fetchImpl: async (_url, init) => {
+      fetchImpl: async (url, init) => {
+        bridgeCalls.push({ url, method: init?.method || "GET" });
         if (init?.method === "OPTIONS") {
-          return { ok: true, headers: new Headers() };
+          return {
+            ok: true,
+            headers: new Headers({ [BRIDGE_HEADER_NAME]: BRIDGE_HEADER_VALUE }),
+          };
         }
         return {
           ok: true,
           json: async () => ({
             ok: true,
-            version: "1.1.2",
+            version: VERSION,
             port: 4317,
-            providers: ["claude", "codex"],
+            pid: 4242,
+            providers: ["claude"],
           }),
         };
       },
     });
-    assert.equal(legacyRes.status, "legacy-bridge");
-    assert.equal(legacyRes.legacy, true);
-    assert.equal(legacyRes.health?.version, "1.1.2");
-
-    const nonBridgeRes = await probeRunningBridge({
-      token: TEST_TOKEN,
-      port: 4317,
-      allowLegacyTokenProbe: true,
-      fetchImpl: async (_url, init) => {
-        if (init?.method === "OPTIONS") {
-          return { ok: true, headers: new Headers() };
-        }
-        return { ok: true, json: async () => ({ status: "some other app" }) };
-      },
-    });
-    assert.equal(nonBridgeRes.status, "other-service");
+    assert.equal(bridgeRes.status, "bridge");
+    assert.equal(bridgeRes.health?.pid, 4242);
+    assert.deepEqual(bridgeCalls, [
+      { url: "http://127.0.0.1:4317/health", method: "OPTIONS" },
+      { url: "http://127.0.0.1:4317/health", method: "GET" },
+    ]);
   });
 });

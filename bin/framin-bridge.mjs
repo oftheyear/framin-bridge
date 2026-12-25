@@ -14,7 +14,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "1.2.1";
+export const VERSION = "1.2.2";
 export const HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
 export const STATE_FILE = path.join(os.homedir(), ".framin-bridge.json");
@@ -108,6 +108,23 @@ export function appendBoundedOutput(chunks, totalBytes, chunk, maxBytes = MAX_OU
   return maxBytes;
 }
 
+const activeChildren = new Set();
+
+export function registerActiveChild(child) {
+  if (child) activeChildren.add(child);
+}
+
+export function unregisterActiveChild(child) {
+  if (child) activeChildren.delete(child);
+}
+
+export function terminateActiveChildren() {
+  for (const child of [...activeChildren]) {
+    activeChildren.delete(child);
+    killChildProcessTree(child);
+  }
+}
+
 export function killChildProcessTree(child) {
   if (!child || !child.pid) return;
   if (process.platform === "win32") {
@@ -125,6 +142,13 @@ export function killChildProcessTree(child) {
         }
       });
       killer.unref?.();
+      return;
+    } catch {
+      // fall through to direct kill
+    }
+  } else {
+    try {
+      process.kill(-child.pid, "SIGKILL");
       return;
     } catch {
       // fall through to direct kill
@@ -262,6 +286,7 @@ export function buildMinimalEnv(provider) {
   }
   if (provider === "claude") {
     env.CLAUDE_CODE_DISABLE_FILE_MENTIONS = "1";
+    env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
   }
   if (provider === "opencode") {
     env.OPENCODE_PERMISSION = '{"*":"deny"}';
@@ -296,7 +321,14 @@ export function buildCliArgs(provider, model, effort) {
     return args;
   }
   if (provider === "agy") {
-    const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands"];
+    const args = [
+      "--sandbox",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--disable-slash-commands",
+    ];
     if (effort) args.push("--effort", effort);
     if (model) args.push("--model", model);
     return args;
@@ -525,7 +557,9 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       env: buildMinimalEnv(provider),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(process.platform !== "win32" ? { detached: true } : {}),
     });
+    registerActiveChild(child);
 
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -536,6 +570,7 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      unregisterActiveChild(child);
       killChildProcessTree(child);
       cleanupSandboxDir(runDir);
       const err = new Error(`CLI "${provider}" ${args.join(" ")} command timed out.`);
@@ -553,6 +588,7 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      unregisterActiveChild(child);
       cleanupSandboxDir(runDir);
       err.status = 502;
       reject(err);
@@ -561,6 +597,7 @@ function runCliSubcommand(provider, args, timeoutMs = MODELS_TIMEOUT_MS) {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      unregisterActiveChild(child);
       cleanupSandboxDir(runDir);
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
@@ -643,7 +680,9 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       env: buildMinimalEnv(provider),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(process.platform !== "win32" ? { detached: true } : {}),
     });
+    registerActiveChild(child);
 
     const stdoutChunks = [];
     const stderrChunks = [];
@@ -654,6 +693,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      unregisterActiveChild(child);
       killChildProcessTree(child);
       cleanupSandboxDir(runDir);
       const err = new Error(`CLI "${provider}" timed out.`);
@@ -671,6 +711,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      unregisterActiveChild(child);
       cleanupSandboxDir(runDir);
       err.status = 502;
       reject(err);
@@ -679,6 +720,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      unregisterActiveChild(child);
       cleanupSandboxDir(runDir);
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
       const stderr = Buffer.concat(stderrChunks).toString("utf8");
@@ -831,22 +873,26 @@ export function createBridgeServer({
       return;
     }
 
-    const nowMs = now();
-    const cutoff = nowMs - authRateLimitWindowMs;
-    failedAuthTimestamps = failedAuthTimestamps.filter((ts) => ts > cutoff);
-    if (failedAuthTimestamps.length >= authRateLimitMax) {
-      sendJson(
-        res,
-        429,
-        { ok: false, error: "Too many failed authentication attempts." },
-        { ...corsHeaders, "Retry-After": String(Math.ceil(authRateLimitWindowMs / 1000)) }
-      );
-      return;
-    }
-
     const presented = extractBearer(req.headers.authorization);
     if (!tokensMatch(token, presented)) {
-      failedAuthTimestamps.push(nowMs);
+      const hasAuthHeader =
+        typeof req.headers.authorization === "string" &&
+        req.headers.authorization.trim().length > 0;
+      if (hasAuthHeader) {
+        const nowMs = now();
+        const cutoff = nowMs - authRateLimitWindowMs;
+        failedAuthTimestamps = failedAuthTimestamps.filter((ts) => ts > cutoff);
+        if (failedAuthTimestamps.length >= authRateLimitMax) {
+          sendJson(
+            res,
+            429,
+            { ok: false, error: "Too many failed authentication attempts." },
+            { ...corsHeaders, "Retry-After": String(Math.ceil(authRateLimitWindowMs / 1000)) }
+          );
+          return;
+        }
+        failedAuthTimestamps.push(nowMs);
+      }
       sendJson(res, 401, { ok: false, error: "Unauthorized." }, corsHeaders);
       return;
     }
@@ -863,6 +909,7 @@ export function createBridgeServer({
     const urlPath = reqUrl.pathname;
 
     if (req.method === "POST" && urlPath === "/shutdown") {
+      terminateActiveChildren();
       cleanupAllSandboxDirs();
       sendJson(res, 200, { ok: true }, corsHeaders);
       setImmediate(() => {
@@ -1034,21 +1081,9 @@ async function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export function isLegacyBridgeHealthPayload(data) {
-  return Boolean(
-    data &&
-      typeof data === "object" &&
-      data.ok === true &&
-      typeof data.version === "string" &&
-      data.version.startsWith("1.") &&
-      Array.isArray(data.providers)
-  );
-}
-
 export async function probeRunningBridge({
   token = "",
   port = DEFAULT_PORT,
-  allowLegacyTokenProbe = false,
   fetchImpl = fetch,
 } = {}) {
   let optionsRes;
@@ -1058,45 +1093,29 @@ export async function probeRunningBridge({
       signal: AbortSignal.timeout(1500),
     });
   } catch {
-    return { status: "none", health: null, legacy: false };
+    return { status: "none", health: null };
   }
 
   const headerVal = optionsRes.headers?.get?.(BRIDGE_HEADER_NAME.toLowerCase());
-  if (headerVal === BRIDGE_HEADER_VALUE) {
-    if (!token) {
-      return { status: "bridge", health: null, legacy: false };
-    }
-    try {
-      const res = await fetchImpl(`http://${HOST}:${port}/health`, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(1500),
-      });
-      if (!res.ok) return { status: "bridge", health: null, legacy: false };
-      const health = await res.json();
-      return { status: "bridge", health, legacy: false };
-    } catch {
-      return { status: "bridge", health: null, legacy: false };
-    }
+  if (headerVal !== BRIDGE_HEADER_VALUE) {
+    return { status: "other-service", health: null };
   }
 
-  if (allowLegacyTokenProbe && token) {
-    try {
-      const res = await fetchImpl(`http://${HOST}:${port}/health`, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(1500),
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        if (isLegacyBridgeHealthPayload(data)) {
-          return { status: "legacy-bridge", health: data, legacy: true };
-        }
-      }
-    } catch {
-      // treat as other service below
-    }
+  if (!token) {
+    return { status: "bridge", health: null };
   }
 
-  return { status: "other-service", health: null, legacy: false };
+  try {
+    const res = await fetchImpl(`http://${HOST}:${port}/health`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return { status: "bridge", health: null };
+    const health = await res.json();
+    return { status: "bridge", health };
+  } catch {
+    return { status: "bridge", health: null };
+  }
 }
 
 async function stopDaemon({ quiet = false } = {}) {
@@ -1106,84 +1125,73 @@ async function stopDaemon({ quiet = false } = {}) {
     return { stopped: false, conflict: false };
   }
   const port = state.port || DEFAULT_PORT;
-  let verified = false;
-  let legacy = false;
+
+  if (!isPidAlive(state.pid)) {
+    removeState();
+    if (!quiet) console.log(`Removed stale state file (pid ${state.pid} is not running).`);
+    return { stopped: false, conflict: false };
+  }
+
+  const probe = await probeRunningBridge({ token: state.token, port });
+  if (probe.status === "other-service") {
+    if (!quiet) {
+      console.error(
+        `Port ${port} is occupied by another service (not framin-bridge). Keeping state file and leaving pid ${state.pid} untouched.`
+      );
+    }
+    return { stopped: false, conflict: true };
+  }
+
+  if (probe.status !== "bridge" || !probe.health?.ok || probe.health.pid !== state.pid) {
+    if (!quiet) {
+      console.error(
+        `Could not verify pid ${state.pid} as framin-bridge on port ${port}. Keeping ${STATE_FILE} intact.`
+      );
+    }
+    return { stopped: false, conflict: false };
+  }
+
+  try {
+    await fetch(`http://${HOST}:${port}/shutdown`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${state.token}` },
+      signal: AbortSignal.timeout(1500),
+    });
+  } catch {
+    // fall through to verified signal kill
+  }
+  for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
+  if (isPidAlive(state.pid)) {
+    try {
+      process.kill(state.pid, "SIGTERM");
+    } catch {
+      // ignore race
+    }
+    for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
+  }
+  if (isPidAlive(state.pid)) {
+    try {
+      process.kill(state.pid, "SIGKILL");
+    } catch {
+      // ignore race
+    }
+    for (let i = 0; i < 10 && isPidAlive(state.pid); i += 1) await sleep(100);
+  }
 
   if (isPidAlive(state.pid)) {
-    const probe = await probeRunningBridge({
-      token: state.token,
-      port,
-      allowLegacyTokenProbe: true,
-    });
-
-    if (probe.status === "bridge" && probe.health?.ok && probe.health.pid === state.pid) {
-      verified = true;
-      try {
-        await fetch(`http://${HOST}:${port}/shutdown`, {
-          method: "POST",
-          headers: { Authorization: `Bearer ${state.token}` },
-          signal: AbortSignal.timeout(1500),
-        });
-      } catch {
-        // fall through to verified signal kill
-      }
-      for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
-      if (isPidAlive(state.pid)) {
-        try {
-          process.kill(state.pid, "SIGTERM");
-        } catch {
-          // ignore race
-        }
-        for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
-      }
-      if (isPidAlive(state.pid)) {
-        try {
-          process.kill(state.pid, "SIGKILL");
-        } catch {
-          // ignore race
-        }
-      }
-    } else if (probe.status === "legacy-bridge") {
-      verified = true;
-      legacy = true;
-      try {
-        process.kill(state.pid, "SIGTERM");
-      } catch {
-        // ignore race
-      }
-      for (let i = 0; i < 20 && isPidAlive(state.pid); i += 1) await sleep(100);
-      if (isPidAlive(state.pid)) {
-        try {
-          process.kill(state.pid, "SIGKILL");
-        } catch {
-          // ignore race
-        }
-      }
-    } else if (probe.status === "other-service") {
-      if (!quiet) {
-        console.error(
-          `Port ${port} is occupied by another service (not framin-bridge). Leaving pid ${state.pid} untouched.`
-        );
-      }
-      return { stopped: false, conflict: true };
+    if (!quiet) {
+      console.error(
+        `framin-bridge (pid ${state.pid}) did not exit cleanly. Keeping ${STATE_FILE} intact.`
+      );
     }
+    return { stopped: false, conflict: false };
   }
 
   removeState();
   if (!quiet) {
-    if (verified) {
-      console.log(
-        legacy
-          ? `Stopped legacy framin-bridge daemon (pid ${state.pid}).`
-          : `Stopped framin-bridge (pid ${state.pid}).`
-      );
-    } else {
-      console.log(
-        `Removed stale state file (pid ${state.pid} did not respond as framin-bridge on port ${port}).`
-      );
-    }
+    console.log(`Stopped framin-bridge (pid ${state.pid}).`);
   }
-  return { stopped: verified, conflict: false };
+  return { stopped: true, conflict: false };
 }
 
 export function parseStartFlags(args = []) {
@@ -1328,6 +1336,13 @@ async function startDaemon(args) {
 
   const state = { pid: child.pid, port: DEFAULT_PORT, token, startedAt: new Date().toISOString() };
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  if (process.platform !== "win32") {
+    try {
+      fs.chmodSync(STATE_FILE, 0o600);
+    } catch {
+      // ignore if filesystem does not support POSIX mode bits
+    }
+  }
 
   for (let i = 0; i < 30; i += 1) {
     const probe = await probeRunningBridge({ token, port: DEFAULT_PORT });
@@ -1343,7 +1358,7 @@ async function startDaemon(args) {
       removeState();
       process.exit(1);
     }
-    if (probe.status === "bridge" && probe.health?.ok) {
+    if (probe.status === "bridge" && probe.health?.ok && probe.health.pid === child.pid) {
       const list = probe.health.providers?.length ? probe.health.providers.join(", ") : "none";
       console.log(
         `framin-bridge v${VERSION} running at http://${HOST}:${DEFAULT_PORT} (pid ${child.pid}) · CLIs: ${list}`
@@ -1366,14 +1381,11 @@ async function showStatus() {
   }
   const alive = isPidAlive(state.pid);
   const port = state.port || DEFAULT_PORT;
-  const probe = alive
-    ? await probeRunningBridge({ token: state.token, port, allowLegacyTokenProbe: true })
-    : null;
-  if (alive && (probe?.status === "bridge" || probe?.status === "legacy-bridge") && probe.health?.ok) {
+  const probe = alive ? await probeRunningBridge({ token: state.token, port }) : null;
+  if (alive && probe?.status === "bridge" && probe.health?.ok && probe.health.pid === state.pid) {
     const list = probe.health.providers?.length ? probe.health.providers.join(", ") : "none";
-    const suffix = probe.legacy ? " [legacy]" : "";
     console.log(
-      `framin-bridge: running${suffix} (pid ${state.pid}, port ${port}, CLIs: ${list})`
+      `framin-bridge: running (pid ${state.pid}, port ${port}, CLIs: ${list})`
     );
     return;
   }
@@ -1393,6 +1405,7 @@ function runServer(args = []) {
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    terminateActiveChildren();
     cleanupAllSandboxDirs();
     if (readState()?.pid === process.pid) {
       removeState();
