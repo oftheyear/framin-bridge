@@ -159,8 +159,8 @@ describe("framin-bridge HTTP server", () => {
     assert.equal(wrong.headers.get(BRIDGE_HEADER_NAME.toLowerCase()), BRIDGE_HEADER_VALUE);
   });
 
-  it("exposes v1.2.2 and strict default/opt-in provider sets", () => {
-    assert.equal(VERSION, "1.2.2");
+  it("exposes v1.2.3 and strict default/opt-in provider sets", () => {
+    assert.equal(VERSION, "1.2.3");
     assert.deepEqual([...ALLOWED_PROVIDERS], ["claude", "codex", "opencode", "agy"]);
     assert.deepEqual([...DEFAULT_ENABLED_PROVIDERS], ["claude"]);
     assert.equal(ALLOWED_PROVIDERS.has("gemini"), false);
@@ -700,6 +700,119 @@ describe("framin-bridge HTTP server", () => {
       assert.equal(thirdRes.status, 200);
     } finally {
       await new Promise((resolve) => modelsServer.close(resolve));
+    }
+  });
+
+  it("terminates the running CLI child process on client disconnect and allows immediate follow-up POST /run", async () => {
+    const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), "framin-bridge-abort-"));
+    const pidFile = path.join(tmpBin, "child.pid");
+    const fakeScript = path.join(tmpBin, "fake-claude.mjs");
+    fs.writeFileSync(
+      fakeScript,
+      [
+        'import fs from "node:fs";',
+        'let input = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (c) => (input += c));',
+        'process.stdin.on("end", () => {',
+        '  if (input.startsWith("SLEEP:")) {',
+        '    const target = input.slice("SLEEP:".length).trim();',
+        '    fs.writeFileSync(target, String(process.pid), "utf8");',
+        '    setTimeout(() => {}, 30000);',
+        '    return;',
+        '  }',
+        '  process.stdout.write("ok:" + input);',
+        '});',
+      ].join("\n"),
+      "utf8"
+    );
+    if (process.platform === "win32") {
+      fs.writeFileSync(
+        path.join(tmpBin, "claude.cmd"),
+        '@echo off\r\n"%~dp0\\fake-claude.mjs" %*\r\n',
+        "utf8"
+      );
+    } else {
+      const shim = path.join(tmpBin, "claude");
+      fs.writeFileSync(shim, `#!/usr/bin/env node\n${fs.readFileSync(fakeScript, "utf8")}`, "utf8");
+      fs.chmodSync(shim, 0o755);
+    }
+
+    const origPath = process.env.PATH;
+    process.env.PATH = `${tmpBin}${path.delimiter}${origPath || ""}`;
+
+    const abortServer = createBridgeServer({
+      token: TEST_TOKEN,
+      port: 4317,
+      enabledProviders: ["claude"],
+    });
+    await new Promise((resolve) => abortServer.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${abortServer.address().port}/run`;
+    const headers = {
+      Origin: ALLOWED_ORIGIN,
+      Authorization: `Bearer ${TEST_TOKEN}`,
+      "Content-Type": "application/json",
+    };
+
+    const isAlive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      const controller = new AbortController();
+      const firstPromise = fetch(url, {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({ provider: "claude", prompt: `SLEEP:${pidFile}` }),
+      }).catch((err) => {
+        if (err?.name !== "AbortError") throw err;
+        return null;
+      });
+
+      const deadline = Date.now() + 3000;
+      while (!fs.existsSync(pidFile) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(fs.existsSync(pidFile), true, "fake CLI should have written its PID file");
+      const childPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      assert.equal(Number.isInteger(childPid) && childPid > 0, true);
+      assert.equal(isAlive(childPid), true, "spawned child process should be running");
+
+      // Simulate pressing Stop in Framin Studio.
+      controller.abort();
+      await firstPromise;
+
+      // Give the loopback TCP FIN a brief moment to trigger disconnect handling, then send follow-up.
+      await new Promise((r) => setTimeout(r, 50));
+      const followUp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ provider: "claude", prompt: "FAST" }),
+      });
+      assert.equal(followUp.status, 200);
+      assert.deepEqual(await followUp.json(), {
+        ok: true,
+        text: "ok:FAST",
+        provider: "claude",
+        model: null,
+      });
+
+      // Confirm the aborted child process was actually terminated.
+      const killDeadline = Date.now() + 3000;
+      while (isAlive(childPid) && Date.now() < killDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(isAlive(childPid), false, "aborted child process must be killed");
+    } finally {
+      process.env.PATH = origPath;
+      await new Promise((resolve) => abortServer.close(resolve));
+      fs.rmSync(tmpBin, { recursive: true, force: true });
     }
   });
 

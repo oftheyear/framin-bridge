@@ -14,7 +14,7 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "1.2.2";
+export const VERSION = "1.2.3";
 export const HOST = "127.0.0.1";
 export const DEFAULT_PORT = 4317;
 export const STATE_FILE = path.join(os.homedir(), ".framin-bridge.json");
@@ -651,8 +651,20 @@ export async function listCodexModels({ timeoutMs = MODELS_TIMEOUT_MS } = {}) {
   }
 }
 
-export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN_TIMEOUT_MS }) {
+export function runCliProcess(
+  { provider, model, effort, prompt, timeoutMs = RUN_TIMEOUT_MS, signal: optSignal },
+  { signal: extraSignal } = {}
+) {
+  const signal = extraSignal ?? optSignal;
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const err = new Error("Client disconnected; CLI request aborted.");
+      err.status = 499;
+      err.code = "ABORT_ERR";
+      reject(err);
+      return;
+    }
+
     const binary = resolveCliBinary(provider);
     if (!binary) {
       const err = new Error(`CLI "${provider}" is not installed on PATH.`);
@@ -690,9 +702,24 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
     let stderrBytes = 0;
     let settled = false;
 
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      unregisterActiveChild(child);
+      killChildProcessTree(child);
+      cleanupSandboxDir(runDir);
+      const err = new Error("Client disconnected; CLI request aborted.");
+      err.status = 499;
+      err.code = "ABORT_ERR";
+      reject(err);
+    };
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", onAbort);
       unregisterActiveChild(child);
       killChildProcessTree(child);
       cleanupSandboxDir(runDir);
@@ -700,6 +727,14 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       err.status = 504;
       reject(err);
     }, timeoutMs);
+
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     child.stdout.on("data", (chunk) => {
       stdoutBytes = appendBoundedOutput(stdoutChunks, stdoutBytes, chunk);
@@ -711,6 +746,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       unregisterActiveChild(child);
       cleanupSandboxDir(runDir);
       err.status = 502;
@@ -720,6 +756,7 @@ export function runCliProcess({ provider, model, effort, prompt, timeoutMs = RUN
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       unregisterActiveChild(child);
       cleanupSandboxDir(runDir);
       const stdout = Buffer.concat(stdoutChunks).toString("utf8");
@@ -1020,19 +1057,40 @@ export function createBridgeServer({
         sendJson(res, 429, { ok: false, error: "Another request is already running" }, corsHeaders);
         return;
       }
+      if (res.destroyed || res.writableEnded || req.aborted) {
+        return;
+      }
 
       runInFlight = true;
+      const abortController = new AbortController();
+      const onClientDisconnect = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.once("close", onClientDisconnect);
+      req.once("aborted", onClientDisconnect);
+
       try {
-        const result = await runCli({
-          provider,
-          model: model || undefined,
-          effort: effort || undefined,
-          prompt,
-        });
-        sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+        const result = await runCli(
+          {
+            provider,
+            model: model || undefined,
+            effort: effort || undefined,
+            prompt,
+          },
+          { signal: abortController.signal }
+        );
+        if (!res.writableEnded && !res.destroyed && !abortController.signal.aborted) {
+          sendJson(res, 200, { ok: true, ...result }, corsHeaders);
+        }
       } catch (err) {
-        sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);
+        if (!res.writableEnded && !res.destroyed && !abortController.signal.aborted) {
+          sendJson(res, err.status || 502, { ok: false, error: err.message }, corsHeaders);
+        }
       } finally {
+        res.off("close", onClientDisconnect);
+        req.off("aborted", onClientDisconnect);
         runInFlight = false;
         resetIdleTimer();
       }
